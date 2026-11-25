@@ -25,7 +25,7 @@
   z-index: 2147483647;
   overflow: hidden;
   --cwi-vh: 1vh;
-  --cwi-readahead-color: #B0B5BC;
+  --cwi-readahead-color: #FFFFFF;
 }
 
 .cwi-work-area {
@@ -46,9 +46,9 @@
 }
 
 .cwi-caption-box {
-  --cwi-readahead-color: #B0B5BC;
+  --cwi-readahead-color: #FFFFFF;
   background-color: rgba(0, 0, 0, 0.90);
-  border-radius: 10px;
+  border-radius: 0;
   padding: 0.42em 0.92em;
   max-width: 92%;
   max-height: 96%;
@@ -63,8 +63,7 @@
 
 .cwi-word {
   position: relative;
-  display: inline-flex;
-  align-items: baseline;
+  display: inline-block;
   white-space: pre;
   font-family: 'CwiRobotoFlex', 'Roboto Flex', 'CwiNotoSansKR', sans-serif;
   font-size: calc(4.8 * var(--cwi-vh, 1vh));
@@ -87,15 +86,13 @@
   transform-origin: center bottom;
 }
 
-.cwi-char {
+.cwi-word--whisper {
+  font-size: calc(3.4 * var(--cwi-vh, 1vh));
+}
+
+.cwi-word-ink {
   display: inline-block;
-  vertical-align: baseline;
-  transform-origin: center bottom;
-  will-change: transform, color;
-  color: var(--cwi-readahead-color, #B0B5BC);
-  transform: translate3d(0, 0em, 0) scale3d(1, 1, 1);
-  backface-visibility: hidden;
-  -webkit-font-smoothing: antialiased;
+  transform-origin: center calc(50% + 0.34em);
 }
 
 .cwi-word[data-locale="ko"] {

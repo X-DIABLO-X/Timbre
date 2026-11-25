@@ -152,6 +152,9 @@
             "type": "integer",
             "minimum": 1
           },
+          "delivery_scale": {"type":"number","minimum":0.5,"maximum":3,"default":1},
+          "wave_keys": {"type": ["array", "null"], "items": {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}}},
+          "letter_offsets_ms": {"type": ["array", "null"], "items": {"type": "integer", "minimum": 0}},
           "duration_ms": {
             "type": "integer",
             "minimum": 1

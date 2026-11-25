@@ -168,6 +168,9 @@ class TypographySpec(BaseModel):
 class WordToken(BaseModel):
     word_id: str = Field(..., pattern=r"^w_[a-zA-Z0-9_]+$")
     text: str = Field(..., min_length=1)
+    delivery_scale: float = Field(default=1.0, ge=0.5, le=3.0)
+    wave_keys: Optional[List[tuple[int, float, float]]] = None
+    letter_offsets_ms: Optional[List[int]] = None
     is_disfluency: bool = Field(default=False)
     start_ms: int = Field(..., ge=0)
     end_ms: int = Field(..., ge=1)
@@ -181,6 +184,18 @@ class WordToken(BaseModel):
         expected_dur = self.end_ms - self.start_ms
         if expected_dur <= 0:
             raise ValueError(f"end_ms ({self.end_ms}) must be strictly > start_ms ({self.start_ms})")
+        if self.wave_keys is not None:
+            times = [t for t, _, _ in self.wave_keys]
+            if not times or times[0] != 0 or times != sorted(set(times)) or any(
+                not -2 <= y <= 2 or not 0 <= color <= 1 for _, y, color in self.wave_keys
+            ):
+                raise ValueError("Invalid motion keyframes")
+        offsets = self.letter_offsets_ms
+        if offsets is not None and (
+            not self.text.isascii() or len(offsets) != len(self.text)
+            or offsets[0] != 0 or offsets != sorted(offsets) or offsets[-1] >= expected_dur
+        ):
+            raise ValueError("Letter offsets must be ordered within the word, starting at zero")
         if self.duration_ms != expected_dur:
             self.duration_ms = expected_dur
         return self

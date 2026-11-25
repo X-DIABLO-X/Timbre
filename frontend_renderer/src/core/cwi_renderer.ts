@@ -2,35 +2,39 @@ import { CaptionSpec, WordToken } from './types';
 import { RenderProfile, DEFAULT_CWI_PROFILE, detectSafari } from './profiles';
 import { bindWordCSSVariables } from './css_scheduler';
 import { PRESENTATION_OFFSET_MS } from './dual_clock';
+import motion from '../../../shared_schemas/caption_motion.json';
 
 type WordRenderPhase = 'unmounted' | 'pre' | 'active' | 'post';
 
-/**
- * Deterministic 60-120 FPS CwiRenderer.
- * Fixes Issue #2 (audio-to-subtitle sync lag & animation stutter):
- *   1. Removes competing CSS @keyframes from .cwi-word so tick(currentTimeMs) has 100%
- *      frame-accurate authority over GPU-composited translate3d(), scale3d(), and background-position.
- *   2. Evaluates word onset directly against currentTimeMs == word.start_ms (zero 420ms or 1750ms onset lag),
- *      while using presentationOffsetMs (1750ms) strictly as the pre-onset Read-Ahead visibility window!
- *   3. Caches each word's render phase ('pre' | 'active' | 'post') so static pre-onset and post-onset
- *      words incur ZERO DOM writes during requestAnimationFrame ticks.
- */
+interface IndexedSpecWindow {
+  spec: CaptionSpec;
+  firstStart: number;
+  lastEnd: number;
+  readAheadStart: number;
+  holdEnd: number;
+}
+
+/** Renders the film examples' whole-word tint and emphasis against media time. */
 export class CwiRenderer {
   private shadowRoot: ShadowRoot;
   private styleEl: HTMLStyleElement;
   private workAreaEl: HTMLDivElement;
+  private sfxBoxEl: HTMLDivElement;
   private captionBoxEl: HTMLDivElement;
 
   private specs: CaptionSpec[] = [];
+  private specWindows: IndexedSpecWindow[] = [];
+  private activeSpecIndex: number = -1;
   private activeSegmentId: string | null = null;
   private wordNodes: Map<string, HTMLSpanElement> = new Map();
-  private charNodes: Map<string, HTMLSpanElement[]> = new Map();
+  private inkNodes: Map<string, HTMLSpanElement> = new Map();
   private wordSpecs: Map<string, WordToken> = new Map();
   private wordPhases: Map<string, WordRenderPhase> = new Map();
   private lockedWordIds: Set<string> = new Set();
 
   private profile: RenderProfile;
   private presentationOffsetMs: number = PRESENTATION_OFFSET_MS;
+  private syncOffsetMs: number = 0;
 
   constructor(hostContainer: HTMLElement, initialProfile?: Partial<RenderProfile>) {
     this.profile = {
@@ -50,10 +54,15 @@ export class CwiRenderer {
     this.workAreaEl = document.createElement('div');
     this.workAreaEl.className = 'cwi-work-area';
 
+    this.sfxBoxEl = document.createElement('div');
+    this.sfxBoxEl.className = 'cwi-sfx-box';
+    this.sfxBoxEl.style.display = 'none';
+
     this.captionBoxEl = document.createElement('div');
     this.captionBoxEl.className = 'cwi-caption-box';
     this.captionBoxEl.style.display = 'none';
 
+    this.workAreaEl.appendChild(this.sfxBoxEl);
     this.workAreaEl.appendChild(this.captionBoxEl);
     this.shadowRoot.appendChild(this.workAreaEl);
   }
@@ -70,7 +79,7 @@ export class CwiRenderer {
         z-index: 2147483647;
         overflow: hidden;
         --cwi-vh: 1vh;
-        --cwi-readahead-color: #B0B5BC;
+        --cwi-readahead-color: #FFFFFF;
       }
 
       .cwi-work-area {
@@ -83,40 +92,62 @@ export class CwiRenderer {
         max-height: 20%;
         display: flex;
         flex-direction: column;
-        justify-content: center;
+        justify-content: flex-end;
         align-items: center;
-        padding: 0.4% 4%;
+        gap: 0.35em;
+        padding: 0 4% 2.8% 4%;
         box-sizing: border-box;
         pointer-events: none;
       }
 
+      .cwi-sfx-box {
+        background-color: rgba(0, 0, 0, 0.92);
+        border-radius: 0px;
+        padding: 0.14em 0.42em;
+        font-family: 'Roboto Flex', system-ui, -apple-system, sans-serif;
+        font-size: calc(3.2 * var(--cwi-vh, 1vh));
+        font-weight: 500;
+        color: #FFFFFF;
+        line-height: 1.15;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+      }
+
       .cwi-caption-box {
-        --cwi-readahead-color: #B0B5BC;
-        background-color: rgba(0, 0, 0, 0.86);
-        border-radius: 6px;
-        padding: 0.38em 0.88em;
+        --cwi-readahead-color: #FFFFFF;
+        background-color: rgba(0, 0, 0, 0.92);
+        border-radius: 0px;
+        padding: 0.18em 0.48em;
         max-width: 90%;
         max-height: 96%;
         display: inline-flex;
         flex-wrap: wrap;
         align-items: baseline;
         justify-content: center;
-        gap: 0.22em 0.34em;
+        gap: 0.12em 0.28em;
         box-sizing: border-box;
-        box-shadow: 0 6px 24px rgba(0, 0, 0, 0.60);
+        text-shadow: 0 2px 6px rgba(0, 0, 0, 0.90);
         contain: layout style;
+      }
+
+      .cwi-caption-box.cwi-caption-box--whisper {
+        padding: 0.12em 0.34em;
+        gap: 0.10em 0.22em;
+      }
+
+      .cwi-caption-box.cwi-caption-box--whisper .cwi-word {
+        font-size: calc(3.0 * var(--cwi-vh, 1vh));
       }
 
       .cwi-word {
         position: relative;
-        display: inline-flex;
-        align-items: baseline;
+        display: inline-block;
         white-space: pre;
         font-family: 'Roboto Flex', system-ui, -apple-system, sans-serif;
-        font-size: calc(4.8 * var(--cwi-vh, 1vh));
-        line-height: 1.16;
+        font-size: calc(4.2 * var(--cwi-vh, 1vh));
+        line-height: 1.14;
         vertical-align: baseline;
         font-optical-sizing: none;
+        transform-origin: center bottom;
         font-variation-settings:
           'wght' var(--cwi-wght, 400),
           'wdth' var(--cwi-wdth, 100),
@@ -131,18 +162,11 @@ export class CwiRenderer {
           'YTUC' 712,
           'YTLC' 514,
           'YTFI' 738;
-        transform-origin: center bottom;
       }
 
-      .cwi-char {
+      .cwi-word-ink {
         display: inline-block;
-        vertical-align: baseline;
-        transform-origin: center bottom;
-        will-change: transform, color;
-        color: var(--cwi-readahead-color, #B0B5BC);
-        transform: translate3d(0, 0em, 0) scale3d(1, 1, 1);
-        backface-visibility: hidden;
-        -webkit-font-smoothing: antialiased;
+        transform-origin: center calc(50% + 0.34em);
       }
 
       .cwi-sfx-badge {
@@ -158,9 +182,65 @@ export class CwiRenderer {
     `;
   }
 
-  private static smoothstep(edge0: number, edge1: number, x: number): number {
-    const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
-    return t * t * (3.0 - 2.0 * t);
+  private static getSpecBounds(spec: CaptionSpec): { firstStart: number; lastEnd: number } | null {
+    const hasWords = Array.isArray(spec.words) && spec.words.length > 0;
+    const hasSfx = Array.isArray(spec.non_speech_events) && spec.non_speech_events.length > 0;
+    if (!hasWords && !hasSfx) return null;
+
+    let firstStart = Number.POSITIVE_INFINITY;
+    let lastEnd = Number.NEGATIVE_INFINITY;
+
+    if (hasWords) {
+      firstStart = Math.min(firstStart, spec.words[0].start_ms);
+      lastEnd = Math.max(lastEnd, spec.words[spec.words.length - 1].end_ms);
+    }
+    if (hasSfx) {
+      for (let i = 0; i < spec.non_speech_events.length; i++) {
+        const ev = spec.non_speech_events[i];
+        if (ev.start_ms < firstStart) firstStart = ev.start_ms;
+        if (ev.end_ms > lastEnd) lastEnd = ev.end_ms;
+      }
+    }
+    if (!Number.isFinite(firstStart) || !Number.isFinite(lastEnd)) return null;
+    return { firstStart, lastEnd };
+  }
+
+  private rebuildSpecWindows(): void {
+    const valid: Array<{ spec: CaptionSpec; firstStart: number; lastEnd: number }> = [];
+    for (let i = 0; i < this.specs.length; i++) {
+      const bounds = CwiRenderer.getSpecBounds(this.specs[i]);
+      if (bounds) {
+        valid.push({
+          spec: this.specs[i],
+          firstStart: bounds.firstStart,
+          lastEnd: bounds.lastEnd,
+        });
+      }
+    }
+
+    const m = valid.length;
+    const windows: IndexedSpecWindow[] = new Array(m);
+    for (let i = 0; i < m; i++) {
+      const curr = valid[i];
+      const prevEnd = i > 0 ? valid[i - 1].lastEnd + 120 : 0;
+      const readAheadStart = Math.min(
+        curr.firstStart,
+        Math.max(prevEnd, curr.firstStart - this.presentationOffsetMs)
+      );
+      const nextFirstStart = i + 1 < m ? valid[i + 1].firstStart : Number.POSITIVE_INFINITY;
+      const holdEnd = Math.min(curr.lastEnd + 360, nextFirstStart);
+
+      windows[i] = {
+        spec: curr.spec,
+        firstStart: curr.firstStart,
+        lastEnd: curr.lastEnd,
+        readAheadStart,
+        holdEnd,
+      };
+    }
+
+    this.specWindows = windows;
+    this.activeSpecIndex = -1;
   }
 
   public getPresentationTimeMs(acousticTimeMs: number): number {
@@ -173,6 +253,19 @@ export class CwiRenderer {
 
   public setPresentationOffsetMs(offsetMs: number): void {
     this.presentationOffsetMs = Math.max(0, offsetMs);
+    this.rebuildSpecWindows();
+  }
+
+  public getSyncOffsetMs(): number {
+    return this.syncOffsetMs;
+  }
+
+  /**
+   * Optional A/V latency calibration offset in milliseconds (default 0).
+   * Positive values advance captions earlier; negative values delay captions.
+   */
+  public setSyncOffsetMs(ms: number): void {
+    this.syncOffsetMs = Number.isFinite(ms) ? ms : 0;
   }
 
   public getProfile(): RenderProfile {
@@ -200,10 +293,11 @@ export class CwiRenderer {
 
   public setCaptionSpecs(specs: CaptionSpec[]): void {
     this.specs = [...specs].sort((a, b) => {
-      const aStart = a.words[0]?.start_ms ?? a.non_speech_events[0]?.start_ms ?? 0;
-      const bStart = b.words[0]?.start_ms ?? b.non_speech_events[0]?.start_ms ?? 0;
+      const aStart = CwiRenderer.getSpecBounds(a)?.firstStart ?? 0;
+      const bStart = CwiRenderer.getSpecBounds(b)?.firstStart ?? 0;
       return aStart - bStart;
     });
+    this.rebuildSpecWindows();
     this.clearActiveSegment();
   }
 
@@ -214,59 +308,120 @@ export class CwiRenderer {
     } else {
       this.specs.push(spec);
       this.specs.sort((a, b) => {
-        const aStart = a.words[0]?.start_ms ?? 0;
-        const bStart = b.words[0]?.start_ms ?? 0;
+        const aStart = CwiRenderer.getSpecBounds(a)?.firstStart ?? 0;
+        const bStart = CwiRenderer.getSpecBounds(b)?.firstStart ?? 0;
         return aStart - bStart;
       });
     }
+    this.rebuildSpecWindows();
 
     // If this spec is currently mounted or no spec is mounted yet, reconcile live nodes
     if (this.activeSegmentId === spec.segment_id || this.specs.length === 1) {
+      const bounds = CwiRenderer.getSpecBounds(spec);
       const refTimeMs =
         currentAcousticTimeMs !== undefined
-          ? this.getPresentationTimeMs(currentAcousticTimeMs)
-          : (spec.words[0]?.start_ms ?? 0) - this.presentationOffsetMs;
+          ? currentAcousticTimeMs + this.syncOffsetMs
+          : (bounds?.firstStart ?? 0) - this.presentationOffsetMs;
       this.mountOrUpdateSegment(spec, refTimeMs);
     }
   }
 
   /**
-   * Finds the single active CaptionSpec for currentTimeMs:
-   * - Enters Read-Ahead up to presentationOffsetMs (1750ms) before firstWord.start_ms,
-   *   clamped so it NEVER preempts the previous segment while the previous segment is still being spoken!
-   * - Remains visible until 320ms after lastWord.end_ms (or until the next segment's speech begins).
+   * Finds the single active CaptionSpec for currentTimeMs using:
+   * 1. O(1) active-index cache (current segment, next segment, or silence gap).
+   * 2. O(log N) binary search fallback for random seeks across 1,300+ segments.
+   * Handles both dialogue segments and wordless SFX-only segments.
    */
   private findActiveSpecForTime(currentTimeMs: number): CaptionSpec | null {
-    const n = this.specs.length;
+    const windows = this.specWindows;
+    const n = windows.length;
     if (n === 0) return null;
 
-    for (let i = 0; i < n; i++) {
-      const spec = this.specs[i];
-      if (!spec.words || spec.words.length === 0) continue;
+    // 1. O(1) fast path: check cached active index & immediate successor
+    const cached = this.activeSpecIndex;
+    if (cached >= 0 && cached < n) {
+      const curr = windows[cached];
+      if (currentTimeMs >= curr.readAheadStart && currentTimeMs <= curr.holdEnd) {
+        // At exact boundary where next segment starts, prefer the newly starting segment
+        if (cached + 1 < n && currentTimeMs >= windows[cached + 1].firstStart) {
+          this.activeSpecIndex = cached + 1;
+          return windows[cached + 1].spec;
+        }
+        return curr.spec;
+      }
 
-      const firstStart = spec.words[0].start_ms;
-      const lastEnd = spec.words[spec.words.length - 1].end_ms;
-
-      // Prevent Read-Ahead of segment i from overlapping active speech of segment i-1
-      const prevEnd =
-        i > 0 && this.specs[i - 1].words.length > 0
-          ? this.specs[i - 1].words[this.specs[i - 1].words.length - 1].end_ms + 120
-          : 0;
-
-      const readAheadWindowStart = Math.max(prevEnd, firstStart - this.presentationOffsetMs);
-
-      const nextFirstStart =
-        i + 1 < n && this.specs[i + 1].words.length > 0
-          ? this.specs[i + 1].words[0].start_ms
-          : Number.POSITIVE_INFINITY;
-
-      const segmentHoldEnd = Math.min(lastEnd + 360, nextFirstStart);
-
-      if (currentTimeMs >= readAheadWindowStart && currentTimeMs <= segmentHoldEnd) {
-        return spec;
+      if (cached + 1 < n) {
+        const next = windows[cached + 1];
+        if (currentTimeMs >= next.readAheadStart && currentTimeMs <= next.holdEnd) {
+          this.activeSpecIndex = cached + 1;
+          return next.spec;
+        }
+        // O(1) silence gap fast-path between cached and cached + 1
+        if (currentTimeMs > curr.holdEnd && currentTimeMs < next.readAheadStart) {
+          return null;
+        }
+      } else if (currentTimeMs > curr.holdEnd) {
+        return null;
       }
     }
+
+    // 2. O(log N) binary search: find largest index `lo` with firstStart <= currentTimeMs
+    let lo = 0;
+    let hi = n - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      if (windows[mid].firstStart <= currentTimeMs) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    // Check `idx` (segment whose speech/SFX has already started)
+    if (idx >= 0) {
+      const w = windows[idx];
+      if (currentTimeMs >= w.readAheadStart && currentTimeMs <= w.holdEnd) {
+        this.activeSpecIndex = idx;
+        return w.spec;
+      }
+    }
+
+    // Check `idx + 1` (upcoming segment in its Read-Ahead window)
+    if (idx + 1 < n) {
+      const next = windows[idx + 1];
+      if (currentTimeMs >= next.readAheadStart && currentTimeMs <= next.holdEnd) {
+        this.activeSpecIndex = idx + 1;
+        return next.spec;
+      }
+    }
+
+    // Check `idx - 1` for safety in case of slightly overlapping segments
+    if (idx - 1 >= 0) {
+      const prev = windows[idx - 1];
+      if (currentTimeMs >= prev.readAheadStart && currentTimeMs <= prev.holdEnd) {
+        this.activeSpecIndex = idx - 1;
+        return prev.spec;
+      }
+    }
+
+    // Cache `idx` (even in silence) so subsequent ticks in the same silence gap stay O(1)
+    this.activeSpecIndex = idx;
     return null;
+  }
+
+  private setWordInk(ink: HTMLSpanElement, word: WordToken): void {
+    ink.textContent = word.text;
+    if (!word.letter_offsets_ms || word.letter_offsets_ms.length !== word.text.length) return;
+    ink.textContent = '';
+    for (const ch of word.text) {
+      const letter = document.createElement('span');
+      letter.textContent = ch;
+      letter.style.display = 'inline-block';
+      letter.style.transformOrigin = 'center 82%';
+      ink.appendChild(letter);
+    }
   }
 
   private mountOrUpdateSegment(spec: CaptionSpec, currentTimeMs: number): void {
@@ -275,9 +430,28 @@ export class CwiRenderer {
       this.activeSegmentId = spec.segment_id;
     }
 
-    this.captionBoxEl.style.display = spec.words.length > 0 ? 'flex' : 'none';
+    const words = spec.words || [];
+    const sfxEvents = spec.non_speech_events || [];
 
-    for (const word of spec.words) {
+    this.captionBoxEl.style.display = words.length > 0 ? 'flex' : 'none';
+
+    // Whole-line whisper detection (matches Buzz's "Why don't they answer?" reference)
+    const avgCrest =
+      words.length > 0
+        ? words.reduce((acc, w) => acc + (w.typography?.crest_scale ?? 1.0), 0) / words.length
+        : 1.0;
+    this.captionBoxEl.classList.toggle('cwi-caption-box--whisper', words.length > 0 && avgCrest < 0.88);
+
+    // Render environmental / vocal SFX stacked above dialogue (including wordless SFX-only segments)
+    if (sfxEvents.length > 0) {
+      this.sfxBoxEl.textContent = sfxEvents.map((e) => e.label).join(' ');
+      this.sfxBoxEl.style.display = 'inline-block';
+    } else {
+      this.sfxBoxEl.style.display = 'none';
+      this.sfxBoxEl.textContent = '';
+    }
+
+    for (const word of words) {
       if (currentTimeMs >= word.start_ms) {
         this.lockedWordIds.add(word.word_id);
       }
@@ -288,18 +462,9 @@ export class CwiRenderer {
         if (this.lockedWordIds.has(word.word_id)) {
           continue;
         }
-        if (existingEl.textContent !== word.text) {
-          existingEl.innerHTML = '';
-          const chars: HTMLSpanElement[] = [];
-          for (const ch of word.text) {
-            const charSpan = document.createElement('span');
-            charSpan.className = 'cwi-char';
-            charSpan.textContent = ch;
-            existingEl.appendChild(charSpan);
-            chars.push(charSpan);
-          }
-          this.charNodes.set(word.word_id, chars);
-        }
+        const ink = this.inkNodes.get(word.word_id)!;
+        this.setWordInk(ink, word);
+        this.wordPhases.set(word.word_id, 'unmounted');
         bindWordCSSVariables(existingEl, word, currentTimeMs, this.profile);
         this.wordSpecs.set(word.word_id, word);
         continue;
@@ -310,25 +475,13 @@ export class CwiRenderer {
       span.dataset.wordId = word.word_id;
       span.dataset.locale = spec.locale || 'en';
 
-      const chars: HTMLSpanElement[] = [];
-      for (const ch of word.text) {
-        const charSpan = document.createElement('span');
-        charSpan.className = 'cwi-char';
-        charSpan.textContent = ch;
-        charSpan.style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-        charSpan.style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
-        span.appendChild(charSpan);
-        chars.push(charSpan);
-      }
-      this.charNodes.set(word.word_id, chars);
-
+      const ink = document.createElement('span');
+      ink.className = 'cwi-word-ink';
+      this.setWordInk(ink, word);
+      ink.style.color = 'var(--cwi-readahead-color)';
+      span.appendChild(ink);
+      this.inkNodes.set(word.word_id, ink);
       bindWordCSSVariables(span, word, currentTimeMs, this.profile);
-      // Pre-onset neutral typography invariant: words in Read-Ahead start at standard baseline font axes
-      if (currentTimeMs < word.start_ms) {
-        span.style.setProperty('--cwi-wght', '400');
-        span.style.setProperty('--cwi-wdth', '100');
-        span.style.setProperty('--cwi-grad', '0');
-      }
       this.captionBoxEl.appendChild(span);
       this.wordNodes.set(word.word_id, span);
       this.wordSpecs.set(word.word_id, word);
@@ -336,15 +489,10 @@ export class CwiRenderer {
     }
   }
 
-  /**
-   * High-frequency 60-120 FPS animation tick driven directly by <video>.currentTime * 1000.
-   * Only mutates the 1-2 words actively being spoken in the current frame;
-   * pre-onset and post-onset words are cached and skipped for zero DOM layout thrashing.
-   * Wave kinematics: continuous traveling wave packet propagating left-to-right through
-   * individual characters anchored to the bottom baseline.
-   */
+  /** Samples the animation from media time so pausing or seeking introduces no transition lag. */
   public tick(currentTimeMs: number): void {
-    const targetSpec = this.findActiveSpecForTime(currentTimeMs);
+    const effectiveTimeMs = currentTimeMs + this.syncOffsetMs;
+    const targetSpec = this.findActiveSpecForTime(effectiveTimeMs);
     if (!targetSpec) {
       if (this.activeSegmentId !== null) {
         this.clearActiveSegment();
@@ -353,157 +501,135 @@ export class CwiRenderer {
     }
 
     if (this.activeSegmentId !== targetSpec.segment_id) {
-      this.mountOrUpdateSegment(targetSpec, currentTimeMs);
+      this.mountOrUpdateSegment(targetSpec, effectiveTimeMs);
     }
 
-    const k = Math.max(0.0, Math.min(1.0, this.profile.intensity));
-    const enableColor = this.profile.enableColorTurn;
-    const enablePop = this.profile.enablePop;
-    const enableHold = this.profile.enableHold;
+    const audibleEvents = targetSpec.non_speech_events.filter(ev =>
+      effectiveTimeMs >= ev.start_ms && effectiveTimeMs < ev.end_ms);
+    const gasp = audibleEvents.find(ev => /gasp/i.test(ev.label));
+    this.sfxBoxEl.textContent = audibleEvents.map(ev => ev.label).join(' ');
+    this.sfxBoxEl.style.display = audibleEvents.length ? 'inline-block' : 'none';
+    const growth = gasp ? Math.min(1, (effectiveTimeMs - gasp.start_ms) /
+      Math.max(1, Math.min(170, (gasp.end_ms - gasp.start_ms) * .4))) : 0;
+    this.sfxBoxEl.style.transform = gasp ? 'scale(' + (1 + .54 * growth) + ')' : '';
+    this.sfxBoxEl.style.color = gasp ? 'color-mix(in srgb, white, #e840df ' + growth*100 + '%)' : '';
+    const { enableColorTurn, enableCrest, enablePop, enableHold } = this.profile;
+    const intensity = Math.max(0, Math.min(1, this.profile.intensity));
+    const whisper = this.captionBoxEl.classList.contains('cwi-caption-box--whisper');
+    const neutral = 'var(--cwi-readahead-color)';
+    const speaker = 'var(--cwi-speaker-color)';
 
-    for (const [wordId, word] of this.wordSpecs.entries()) {
-      const el = this.wordNodes.get(wordId);
-      if (!el) continue;
+    for (const [wordId, word] of this.wordSpecs) {
+      const el = this.wordNodes.get(wordId)!;
+      const ink = this.inkNodes.get(wordId)!;
+      const elapsed = effectiveTimeMs - word.start_ms;
+      const duration = Math.max(motion.minimum_ms, word.end_ms - word.start_ms);
+      const lastGlyph = Math.max(0, ...(word.letter_offsets_ms || []));
+      const waveEnd = word.wave_keys?.[word.wave_keys.length - 1]?.[0] ??
+        (word.letter_offsets_ms ? lastGlyph + motion.glyph_jump[motion.glyph_jump.length - 1][0] : 0);
+      const phase = elapsed < 0 ? 'pre' : elapsed >= Math.max(duration, waveEnd) ? 'post' : 'active';
+      const previousPhase = this.wordPhases.get(wordId);
 
-      const chars = this.charNodes.get(wordId) || [];
-      const prevPhase = this.wordPhases.get(wordId);
-
-      // STATE 1: Read-Ahead Layer (currentTimeMs < word.start_ms)
-      if (currentTimeMs < word.start_ms) {
-        this.lockedWordIds.delete(wordId);
-        if (prevPhase !== 'pre') {
-          for (let i = 0; i < chars.length; i++) {
-            chars[i].style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-            chars[i].style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
+      if (phase !== previousPhase) {
+        this.wordPhases.set(wordId, phase);
+        ink.style.willChange = phase === 'active' ? 'transform' : 'auto';
+        if (phase === 'pre') {
+          this.lockedWordIds.delete(wordId);
+          delete el.dataset.cwiLocked;
+        } else {
+          this.lockedWordIds.add(wordId);
+          el.dataset.cwiLocked = 'true';
+        }
+        if (phase !== 'active') {
+          ink.style.transform = '';
+          for (const letter of Array.from(ink.children) as HTMLElement[]) {
+            letter.style.color = '';
+            letter.style.transform = '';
           }
-          el.style.setProperty('--cwi-wght', '400');
-          el.style.setProperty('--cwi-wdth', '100');
-          el.style.setProperty('--cwi-grad', '0');
-          this.wordPhases.set(wordId, 'pre');
+          ink.style.color = phase === 'post' && enableColorTurn ? speaker : neutral;
+        }
+      }
+
+      if (word.delivery_scale && word.delivery_scale !== 1) {
+        const attack = Math.min(1, Math.max(0, elapsed / Math.min(240, duration * .4)));
+        const release = Math.min(1, Math.max(0, (duration - elapsed) / Math.min(180, duration * .3)));
+        const t = Math.min(attack, release);
+        const scale = 1 + (word.delivery_scale - 1) * t*t*(3-2*t);
+        ink.style.fontSize = scale + 'em';
+        if (word.delivery_scale > 1) {
+          const emphasis = Math.max(0, Math.min(1, (scale - 1) * 4));
+          ink.style.setProperty('--cwi-wght', String(500 + (word.typography.wght - 500) * emphasis));
+        }
+      }
+      const preparing = phase === 'pre' && word.letter_offsets_ms && !word.wave_keys?.length &&
+        elapsed >= motion.glyph_jump[0][0];
+      if (phase !== 'active' && !preparing) {
+        if (phase === 'pre' && word.letter_offsets_ms) {
+          for (const letter of Array.from(ink.children) as HTMLElement[]) letter.style.transform = '';
         }
         continue;
       }
 
-      if (!this.lockedWordIds.has(wordId)) {
-        this.lockedWordIds.add(wordId);
-        el.dataset.cwiLocked = 'true';
+      if (word.letter_offsets_ms && ink.children.length) {
+        ink.style.transform = '';
+        ink.style.color = neutral;
+        for (let i = 0; i < ink.children.length; i++) {
+          const compact = word.text.replace(/[^\p{L}\p{N}]/gu, '').length <= 3;
+          const age = elapsed - (compact ? 0 : word.letter_offsets_ms[i]);
+          const letter = ink.children[i] as HTMLElement;
+          const jump = motion.glyph_jump;
+          const nextJump = jump.findIndex(key => key[0] > age);
+          const leftJump = jump[nextJump < 0 ? jump.length - 1 : Math.max(0, nextJump - 1)];
+          const rightJump = nextJump < 0 ? leftJump : jump[nextJump];
+          const progress = Math.max(0, (age - leftJump[0]) / Math.max(1, rightJump[0] - leftJump[0]));
+          const deliveryAccent = word.delivery_scale !== undefined && word.delivery_scale !== 1;
+          let shift = deliveryAccent ? 0 : leftJump[1] + progress * (rightJump[1] - leftJump[1]);
+          const stretch = deliveryAccent || word.wave_keys?.length ? 1 : leftJump[2] + progress * (rightJump[2] - leftJump[2]);
+          let mix = age < 0 ? 0 : Math.min(1, .45 + age / 84);
+          if (word.wave_keys?.length) {
+            const keys = word.wave_keys;
+            const next = keys.findIndex(key => key[0] > elapsed);
+            const left = keys[next < 0 ? keys.length - 1 : Math.max(0, next - 1)];
+            const right = next < 0 ? left : keys[next];
+            const u = Math.max(0, (elapsed - left[0]) / Math.max(1, right[0] - left[0]));
+            shift = left[1] + u * (right[1] - left[1]);
+            mix = left[2] + u * (right[2] - left[2]);
+          }
+          const motionStrength = (enableHold || enableCrest || enablePop) ? intensity : 0;
+          letter.style.transformOrigin = 'center bottom';
+          letter.style.transform = 'translateY(' + motionStrength * shift + 'em)' +
+            (stretch === 1 ? '' : ' scaleY(' + (1 + motionStrength * (stretch - 1)) + ')');
+          letter.style.color = !enableColorTurn || mix === 0 ? neutral : mix === 1 ? speaker
+            : 'color-mix(in srgb, ' + neutral + ', ' + speaker + ' ' + mix * 100 + '%)';
+        }
+        continue;
       }
 
       const t = word.typography;
-
-      // STATE 3: Post-Onset / Completed Word (currentTimeMs >= word.end_ms)
-      if (currentTimeMs >= word.end_ms) {
-        if (prevPhase !== 'post') {
-          for (let i = 0; i < chars.length; i++) {
-            chars[i].style.color = enableColor ? 'var(--cwi-speaker-color, #4FC3F7)' : '#FFFFFF';
-            chars[i].style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
-          }
-          const weightK = this.profile.enableWeight ? k : 0.0;
-          let wght = Math.round(400 + weightK * (t.wght - 400));
-          if (this.profile.isSafari && wght >= 398 && wght <= 402) {
-            wght = 404;
-          }
-          const wdth = Math.round(100 + weightK * (t.wdth - 100));
-          const grad = Math.round(weightK * t.grad);
-          el.style.setProperty('--cwi-wght', `${wght}`);
-          el.style.setProperty('--cwi-wdth', `${wdth}`);
-          el.style.setProperty('--cwi-grad', `${grad}`);
-          this.wordPhases.set(wordId, 'post');
-        }
-        continue;
-      }
-
-      // STATE 2: Active Word - Traveling Wave Packet across Characters (00:52 Synchronization)
-      const dur = Math.max(80, word.duration_ms);
-      const progress = Math.max(0.0, Math.min(1.0, (currentTimeMs - word.start_ms) / dur));
-      const numChars = chars.length;
-      const sPeak = 1.0 + k * Math.max(0.15, (t.crest_scale * t.pop_scale - 1.0));
-      const holdPeakEm = enableHold ? k * t.hold_lift_em : 0.0;
-      const sigma = Math.max(0.18, 1.2 / Math.max(1, numChars));
-
-      // Performance Optimization (Bug #4): Only mutate font-variation axes once upon onset transition,
-      // avoiding HarfBuzz glyph re-rasterization on every 16ms animation tick.
-      if (prevPhase !== 'active') {
-        this.wordPhases.set(wordId, 'active');
-        const weightK = this.profile.enableWeight ? k : 0.0;
-        let wght = Math.round(400 + weightK * (t.wght - 400));
-        if (this.profile.isSafari && wght >= 398 && wght <= 402) {
-          wght = 404;
-        }
-        const wdth = Math.round(100 + weightK * (t.wdth - 100));
-        const grad = Math.round(weightK * t.grad);
-        el.style.setProperty('--cwi-wght', `${wght}`);
-        el.style.setProperty('--cwi-wdth', `${wdth}`);
-        el.style.setProperty('--cwi-grad', `${grad}`);
-      }
-
-      // Detect if word is shouting (high vocal intensity / all-caps / exclamation / high crest scale)
-      const cleanTxt = word.text.replace(/[^a-zA-Z]/g, '');
-      const isAllCaps = cleanTxt.length > 1 && cleanTxt === cleanTxt.toUpperCase();
-      const hasExclamation = word.text.endsWith('!');
-      const isHighCrest = t && (t.crest_scale >= 1.30);
-      const isHighProsody = word.prosody && (word.prosody.rms_db >= -18.0 && word.prosody.prominence_score >= 0.70);
-      const isShout = isAllCaps || hasExclamation || isHighCrest || isHighProsody;
-
-      if (isShout) {
-        // SHOUT WORD: Entire word zooms in and zooms out synchronously according to timings (no wave format)
-        const sShoutPeak = 1.0 + k * Math.max(0.25, (t.crest_scale * 1.20 - 1.0));
-        const zoomEnvelope = Math.pow(Math.sin(progress * Math.PI), 0.75);
-        const wordScale = enablePop ? (1.0 + (sShoutPeak - 1.0) * zoomEnvelope) : 1.0;
-        const yLiftEm = enableHold ? (holdPeakEm * Math.sin(progress * Math.PI)) : 0.0;
-
-        for (let i = 0; i < numChars; i++) {
-          const charEl = chars[i];
-          const ch = charEl.textContent || '';
-          const isPunct = /^[.,\/#!$%\^&\*;:{}=\-_`~()]$/.test(ch);
-          const charScale = isPunct ? 1.0 : wordScale;
-
-          charEl.style.transform = `translate3d(0, ${yLiftEm.toFixed(4)}em, 0) scale3d(${charScale.toFixed(4)}, ${charScale.toFixed(4)}, 1)`;
-          if (enableColor) {
-            charEl.style.color = 'var(--cwi-speaker-color, #4FC3F7)';
-          } else {
-            charEl.style.color = '#FFFFFF';
-          }
-        }
-      } else {
-        // NORMAL WORD: Traveling wave packet across characters (progressive phonetic wipe)
-        for (let i = 0; i < numChars; i++) {
-          const charEl = chars[i];
-          const tau = (i + 0.5) / Math.max(1, numChars);
-          const dist = tau - progress;
-          const wave = Math.exp(-(dist * dist) / (2.0 * sigma * sigma));
-
-          const ch = charEl.textContent || '';
-          const isPunct = /^[.,\/#!$%\^&\*;:{}=\-_`~()]$/.test(ch);
-
-          // Zero-latency attack: wave starts immediately with voice onset
-          const charScale = isPunct ? 1.0 : (enablePop ? (1.0 + (sPeak - 1.0) * wave) : 1.0);
-          const yLiftEm = enableHold ? (holdPeakEm * Math.sin(progress * Math.PI) * wave) : 0.0;
-
-          charEl.style.transform = `translate3d(0, ${yLiftEm.toFixed(4)}em, 0) scale3d(${charScale.toFixed(4)}, ${charScale.toFixed(4)}, 1)`;
-
-          if (enableColor) {
-            // Horizontal color wipe strictly triggers as progress reaches character phonetic threshold
-            // Character 0 turns speaker color instantly at progress >= 0.0 (exact voice onset)
-            const charActivationThreshold = i / Math.max(1, numChars);
-            if (progress >= charActivationThreshold) {
-              charEl.style.color = 'var(--cwi-speaker-color, #4FC3F7)';
-            } else {
-              charEl.style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-            }
-          } else {
-            charEl.style.color = '#FFFFFF';
-          }
-        }
-      }
+      const crest = enableCrest ? t.crest_scale : 1;
+      const pop = enablePop && crest >= 1 ? t.pop_scale : 1;
+      const peak = whisper ? Math.min(1.05, Math.max(0.96, crest * pop))
+        : Math.min(1.72, Math.max(0.76, crest * pop));
+      const ramp = Math.min(motion.ramp_ms, duration / 2);
+      const progress = Math.min(elapsed / ramp, (duration - elapsed) / ramp, 1);
+      const envelope = progress * progress * (3 - 2 * progress);
+      const scale = 1 + intensity * (peak - 1) * envelope;
+      const lift = enableHold && !whisper ? intensity * t.hold_lift_em * envelope : 0;
+      ink.style.transform = 'translateY(' + lift.toFixed(4) + 'em) scale(' + scale.toFixed(4) + ')';
+      const tint = Math.min(1, elapsed / motion.tint_ms);
+      ink.style.color = !enableColorTurn || tint === 0 ? neutral : tint === 1 ? speaker
+        : 'color-mix(in srgb, ' + neutral + ', ' + speaker + ' ' + (tint * 100).toFixed(2) + '%)';
     }
   }
 
   private clearActiveSegment(): void {
     this.captionBoxEl.innerHTML = '';
     this.captionBoxEl.style.display = 'none';
+    this.captionBoxEl.classList.remove('cwi-caption-box--whisper');
+    this.sfxBoxEl.style.display = 'none';
+    this.sfxBoxEl.textContent = '';
     this.activeSegmentId = null;
-    this.charNodes.clear();
+    this.inkNodes.clear();
     this.wordNodes.clear();
     this.wordSpecs.clear();
     this.wordPhases.clear();
@@ -511,6 +637,8 @@ export class CwiRenderer {
 
   public clear(): void {
     this.specs = [];
+    this.specWindows = [];
+    this.activeSpecIndex = -1;
     this.lockedWordIds.clear();
     this.clearActiveSegment();
   }
@@ -526,5 +654,9 @@ export class CwiRenderer {
 
   public getWordCount(): number {
     return this.wordNodes.size;
+  }
+
+  public getActiveSegmentId(): string | null {
+    return this.activeSegmentId;
   }
 }

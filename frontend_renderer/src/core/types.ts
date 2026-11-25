@@ -89,6 +89,9 @@ export interface WordToken {
   start_ms: number;
   end_ms: number;
   duration_ms: number;
+  delivery_scale?: number;
+  wave_keys?: [number, number, number][] | null;
+  letter_offsets_ms?: number[] | null;
   speaker: SpeakerInfo;
   prosody: ProsodyMetrics;
   typography: TypographySpec;

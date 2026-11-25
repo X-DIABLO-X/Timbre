@@ -12,7 +12,9 @@ from backend.config import EngineConfig
 SpeakerState = Literal["unknown", "provisional", "stable", "corrected"]
 
 _NYQ = 8000.0
-_BP_SOS = scipy.signal.butter(5, [120.0 / _NYQ, 4500.0 / _NYQ], btype="bandpass", output="sos")
+# Widen bandpass to [65 Hz, 7600 Hz] so deep male F0 (65-115 Hz) is never attenuated
+# and upper mel bands (4500-7600 Hz) carry real vocal formants rather than stopband noise.
+_BP_SOS = scipy.signal.butter(4, [65.0 / _NYQ, 7600.0 / _NYQ], btype="bandpass", output="sos")
 
 
 @dataclass
@@ -41,6 +43,7 @@ class Lightweight512MBDiarizer:
         max_speakers: int = 6,
         similarity_threshold: float = 0.62,
         continuity_bonus: float = 0.14,
+        use_speaker_adapter: bool = True,
     ):
         self.max_speakers = max_speakers
         self.similarity_threshold = similarity_threshold
@@ -50,20 +53,35 @@ class Lightweight512MBDiarizer:
         self.last_speaker_id: Optional[str] = None
         self.last_end_ms: int = -10000
         self.neural_encoder = None
+        self.speaker_adapter = None
+        self._device = "cpu"
         self._try_load_neural_encoder()
+        if use_speaker_adapter and self.neural_encoder is not None:
+            self._try_load_speaker_adapter()
 
     def _try_load_neural_encoder(self) -> None:
         try:
             import torch
             from speechbrain.inference.speaker import EncoderClassifier
 
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            self._device = "cuda" if torch.cuda.is_available() else "cpu"
             self.neural_encoder = EncoderClassifier.from_hparams(
                 source="speechbrain/spkrec-ecapa-voxceleb",
-                run_opts={"device": device},
+                run_opts={"device": self._device},
             )
         except Exception:
             self.neural_encoder = None
+
+    def _try_load_speaker_adapter(self) -> None:
+        try:
+            from training.models.cinema_speaker_adapter import load_cinema_speaker_adapter
+
+            self.speaker_adapter = load_cinema_speaker_adapter(
+                checkpoint_path="weights/cinema_speaker_adapter.pt",
+                device=self._device,
+            )
+        except Exception:
+            self.speaker_adapter = None
 
     def _filter_voiced_speech(self, audio_f32: np.ndarray, sr: int = 16000) -> np.ndarray:
         """
@@ -93,45 +111,55 @@ class Lightweight512MBDiarizer:
         min_lag = int(sr / 400)  # 40 (400 Hz)
         max_lag = int(sr / 65)   # 246 (65 Hz)
 
-        rms_frames = []
-        harm_frames = []
-        zcr_frames = []
-        for i in range(n_frames):
-            f = filtered[i * hop_len : i * hop_len + frame_len]
-            rms = float(np.sqrt(np.mean(f**2)))
-            rms_frames.append(rms)
-            zcr = float(np.mean(f[:-1] * f[1:] < 0))
-            zcr_frames.append(zcr)
-            if rms > 1e-4:
-                r = np.correlate(f, f, mode="full")[len(f) - 1 :]
-                r_norm = r / (r[0] + 1e-8)
-                harm_frames.append(float(np.max(r_norm[min_lag:max_lag])))
-            else:
-                harm_frames.append(0.0)
+        # Vectorized framing + FFT autocorrelation (10-20x faster than per-frame np.correlate)
+        stride = filtered.strides[0]
+        frames = np.lib.stride_tricks.as_strided(
+            filtered, shape=(n_frames, frame_len), strides=(hop_len * stride, stride)
+        )
+        rms_arr = np.sqrt(np.mean(frames ** 2, axis=1) + 1e-12)
+        zcr_arr = np.mean(frames[:, :-1] * frames[:, 1:] < 0, axis=1)
 
-        rms_arr = np.array(rms_frames)
-        harm_arr = np.array(harm_frames)
-        zcr_arr = np.array(zcr_frames)
+        n_fft = 1024
+        spec = np.fft.rfft(frames, n=n_fft, axis=1)
+        acf = np.fft.irfft(spec * np.conj(spec), n=n_fft, axis=1)[:, :frame_len]
+        acf_norm = acf / (acf[:, 0:1] + 1e-8)
+        harm_arr = np.where(rms_arr > 1e-4, np.max(acf_norm[:, min_lag:max_lag], axis=1), 0.0)
 
         noise_floor = float(np.percentile(rms_arr, 20))
         peak_rms = float(np.percentile(rms_arr, 95))
         energy_thresh = max(0.005, noise_floor + 0.12 * (peak_rms - noise_floor))
 
         voiced_mask = (harm_arr >= 0.35) & (rms_arr >= energy_thresh) & (zcr_arr <= 0.28)
-        dilated_mask = np.copy(voiced_mask)
-        for i in range(len(voiced_mask)):
-            if voiced_mask[i]:
-                for d in range(-2, 3):
-                    if 0 <= i + d < len(voiced_mask):
-                        dilated_mask[i + d] = True
+        # Morphological dilation (+/- 2 frames) using 1D convolution
+        dilated_mask = np.convolve(voiced_mask.astype(np.int32), np.ones(5, dtype=np.int32), mode="same") > 0
 
-        slices = [
-            filtered[i * hop_len : min(len(filtered), (i + 1) * hop_len)]
-            for i, is_v in enumerate(dilated_mask)
-            if is_v
-        ]
-        if slices and sum(len(s) for s in slices) >= 800:
-            return np.ascontiguousarray(np.concatenate(slices), dtype=np.float32)
+        # Extract contiguous voiced runs with short 5ms fade-in/out to prevent splice clicks
+        runs: List[np.ndarray] = []
+        fade = min(80, hop_len // 2)
+        in_run = False
+        run_start = 0
+        for i, is_v in enumerate(dilated_mask):
+            if is_v and not in_run:
+                run_start = i * hop_len
+                in_run = True
+            elif not is_v and in_run:
+                seg = filtered[run_start : min(len(filtered), i * hop_len)].copy()
+                if len(seg) > 2 * fade:
+                    ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                    seg[:fade] *= ramp
+                    seg[-fade:] *= ramp[::-1]
+                runs.append(seg)
+                in_run = False
+        if in_run:
+            seg = filtered[run_start:].copy()
+            if len(seg) > 2 * fade:
+                ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)
+                seg[:fade] *= ramp
+                seg[-fade:] *= ramp[::-1]
+            runs.append(seg)
+
+        if runs and sum(len(s) for s in runs) >= 800:
+            return np.ascontiguousarray(np.concatenate(runs), dtype=np.float32)
         return np.ascontiguousarray(filtered, dtype=np.float32)
 
     def _extract_embedding(
@@ -158,8 +186,11 @@ class Lightweight512MBDiarizer:
                     voiced_padded = voiced
 
                 with torch.no_grad():
-                    wav_t = torch.from_numpy(np.ascontiguousarray(voiced_padded, dtype=np.float32)).unsqueeze(0)
-                    emb = self.neural_encoder.encode_batch(wav_t).squeeze().cpu().numpy()
+                    wav_t = torch.from_numpy(np.ascontiguousarray(voiced_padded, dtype=np.float32)).unsqueeze(0).to(self._device)
+                    emb_t = self.neural_encoder.encode_batch(wav_t).squeeze()
+                    if self.speaker_adapter is not None and emb_t.ndim == 1 and emb_t.shape[0] == 192:
+                        emb_t = self.speaker_adapter(emb_t.unsqueeze(0)).squeeze(0)
+                    emb = emb_t.detach().cpu().numpy()
                     norm = float(np.linalg.norm(emb))
                     if norm > 1e-8:
                         emb = (emb / norm).astype(np.float32)
@@ -306,20 +337,24 @@ class Lightweight512MBDiarizer:
         segment_audios: List[np.ndarray],
         segment_spans_ms: Optional[List[Tuple[int, int]]] = None,
         seed_embeddings: Optional[Dict[str, np.ndarray]] = None,
+        seed_prototype_banks: Optional[Dict[str, List[np.ndarray]]] = None,
         fixed_speaker_overrides: Optional[Dict[int, str]] = None,
+        use_cache: bool = True,
     ) -> List[str]:
         """
         Two-pass global speaker clustering + isolated-turn glitch smoothing for offline VOD
-        (generate_dune_cwi_v2.py). Ensures the same voice receives a consistent color across
-        the entire video.
+        (generate_dune_cwi_v2.py). Supports multi-prototype anchor banks + Cinema Speaker
+        Projection Adapter so the same voice keeps a consistent color across quiet indoor
+        rooms and loud outdoor/score scenes.
         """
         n_segs = len(segment_audios)
         if n_segs == 0:
             return []
 
         embeddings: List[Optional[np.ndarray]] = []
-        cache_path = Path("D:/dune/segment_embeddings_cache.npy")
-        if cache_path.exists() and n_segs == 1323:
+        cache_tag = "ecapa_adapted" if self.speaker_adapter is not None else ("ecapa_raw" if self.neural_encoder is not None else "mfcc47")
+        cache_path = Path(f"D:/dune/segment_embeddings_{cache_tag}_v2.npy")
+        if use_cache and cache_path.exists():
             try:
                 cached_arr = np.load(str(cache_path), allow_pickle=True)
                 if len(cached_arr) == n_segs:
@@ -331,6 +366,11 @@ class Lightweight512MBDiarizer:
             embeddings = [
                 self._extract_embedding(seg) for seg in segment_audios
             ]
+            if use_cache and cache_path.parent.exists():
+                try:
+                    np.save(str(cache_path), np.array(embeddings, dtype=object))
+                except Exception:
+                    pass
 
         # Fill any ultra-short segment with its nearest neighbor's embedding
         last_valid: Optional[np.ndarray] = None
@@ -344,32 +384,19 @@ class Lightweight512MBDiarizer:
         if len(valid_indices) < 2:
             return ["SPK_00"] * n_segs
 
-        X = np.stack([embeddings[i] for i in valid_indices], axis=0)
+        # Build unified prototype bank (prefer multi-prototype banks over single mean centroids)
+        proto_banks: Dict[str, List[np.ndarray]] = {}
+        if seed_prototype_banks:
+            for spk_id, vecs in seed_prototype_banks.items():
+                if vecs:
+                    proto_banks[spk_id] = vecs
+        if seed_embeddings:
+            for spk_id, vec in seed_embeddings.items():
+                if spk_id not in proto_banks:
+                    proto_banks[spk_id] = [vec]
 
-        # Discover optimal speaker count k in [2, max_speakers] via cosine Silhouette score
-        best_k = 2
-        best_sil = -1.0
-        max_k = min(self.max_speakers, len(valid_indices) - 1)
-        for k in range(3, max(4, max_k + 1)):
-            try:
-                model = AgglomerativeClustering(
-                    n_clusters=k, linkage="ward"
-                ).fit(X)
-                if len(set(model.labels_)) < 2:
-                    continue
-                sil = float(silhouette_score(X, model.labels_, metric="euclidean"))
-                if sil > best_sil:
-                    best_sil = sil
-                    best_k = k
-            except Exception:
-                continue
-
-        final_cluster = AgglomerativeClustering(
-            n_clusters=best_k, linkage="ward"
-        ).fit(X)
-
-        if seed_embeddings and len(seed_embeddings) >= 2:
-            # High-Fidelity Seed-Anchored Diarization Path
+        if len(proto_banks) >= 2:
+            # High-Fidelity Multi-Prototype Seed-Anchored Diarization Path
             raw_labels = ["SPK_00"] * n_segs
             for i in range(n_segs):
                 if fixed_speaker_overrides and i in fixed_speaker_overrides:
@@ -381,7 +408,7 @@ class Lightweight512MBDiarizer:
                     raw_labels[i] = raw_labels[i - 1] if i > 0 else "SPK_00"
                     continue
 
-                best_spk = "SPK_00"
+                best_spk = raw_labels[i - 1] if i > 0 else "SPK_00"
                 best_score = -1.0
                 gap_ms = (
                     (segment_spans_ms[i][0] - segment_spans_ms[i - 1][1])
@@ -389,8 +416,12 @@ class Lightweight512MBDiarizer:
                     else 9999
                 )
 
-                for spk_id, seed_vec in seed_embeddings.items():
-                    sim = float(np.dot(emb, seed_vec))
+                for spk_id, vecs in proto_banks.items():
+                    # Combine best-matching scene prototype (70%) and mean prototype (30%)
+                    sims = [float(np.dot(emb, v)) for v in vecs if v.shape == emb.shape]
+                    if not sims:
+                        continue
+                    sim = 0.70 * max(sims) + 0.30 * float(np.mean(sims))
                     bonus = (
                         self.continuity_bonus
                         if (i > 0 and spk_id == raw_labels[i - 1] and gap_ms <= 1600)
@@ -403,6 +434,30 @@ class Lightweight512MBDiarizer:
 
                 raw_labels[i] = best_spk
         else:
+            X = np.stack([embeddings[i] for i in valid_indices], axis=0)
+
+            # Discover optimal speaker count k in [2, max_speakers] via Silhouette score
+            best_k = 2
+            best_sil = -1.0
+            max_k = min(self.max_speakers, len(valid_indices) - 1)
+            for k in range(2, max(3, max_k + 1)):
+                try:
+                    model = AgglomerativeClustering(
+                        n_clusters=k, linkage="ward"
+                    ).fit(X)
+                    if len(set(model.labels_)) < 2:
+                        continue
+                    sil = float(silhouette_score(X, model.labels_, metric="euclidean"))
+                    if sil > best_sil:
+                        best_sil = sil
+                        best_k = k
+                except Exception:
+                    continue
+
+            final_cluster = AgglomerativeClustering(
+                n_clusters=best_k, linkage="ward"
+            ).fit(X)
+
             # Unsupervised Agglomerative Clustering Fallback Path
             cluster_to_spk: Dict[int, str] = {}
             used_spk_ids = set()
