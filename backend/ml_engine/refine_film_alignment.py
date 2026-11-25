@@ -10,6 +10,7 @@ import soundfile as sf
 import torch
 import torchaudio
 
+from backend.ml_engine.delivery_accents import apply_delivery
 from backend.ml_engine.phone_alignment import PhoneAligner
 
 
@@ -96,5 +97,6 @@ if __name__=="__main__":
     torch.set_num_threads(3)
     segments=json.loads(args.captions.read_bytes())
     stats=refine(args.audio,segments,device)
+    stats['delivery_accents'] = apply_delivery(args.audio, segments)
     args.output.write_text(json.dumps(segments,indent=2),encoding="utf8")
     print(dict(stats),device,"elapsed",time.perf_counter()-start,"GPU MiB",torch.cuda.max_memory_allocated()/2**20)
