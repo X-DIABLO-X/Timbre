@@ -6,17 +6,19 @@ let shadowRoot = null;
 let captionBoxEl = null;
 let activeVideo = null;
 let wordNodes = new Map();
-let charNodes = new Map();
+let inkNodes = new Map();
 let wordSpecs = new Map();
 let wordPhases = new Map();
 let lockedWordIds = new Set();
 let userIntensity = 1.0;
 let rafRunning = false;
 
-function smoothstep(edge0, edge1, x) {
-  const t = Math.max(0.0, Math.min(1.0, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
-  return t * t * (3.0 - 2.0 * t);
-}
+// Match shared_schemas/caption_motion.json in this unbundled content script.
+const TINT_MS = 70;
+const RAMP_MS = 100;
+const MINIMUM_MS = 170;
+const NEUTRAL = 'var(--cwi-readahead-color)';
+const SPEAKER = 'var(--cwi-speaker-color)';
 
 function ensureVideoOverlay() {
   const videos = Array.from(document.querySelectorAll('video'));
@@ -33,6 +35,11 @@ function ensureVideoOverlay() {
   }
 
   if (!hostOverlay || !parent.contains(hostOverlay)) {
+    wordNodes.clear();
+    inkNodes.clear();
+    wordSpecs.clear();
+    wordPhases.clear();
+    lockedWordIds.clear();
     hostOverlay = document.createElement('div');
     hostOverlay.id = 'cwi-shadow-host';
     hostOverlay.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:2147483647;';
@@ -63,9 +70,20 @@ chrome.runtime.onMessage.addListener((msg) => {
   if (msg.type === 'RENDER_CAPTION_SPEC' && msg.payload) {
     ingestSpec(msg.payload);
   } else if (msg.type === 'APPLY_USER_PROFILE' && msg.profile) {
-    userIntensity = Number(msg.profile.intensity ?? 1.0);
+    const intensity = Number(msg.profile.intensity ?? 1);
+    if (!Number.isFinite(intensity)) return;
+    userIntensity = Math.max(0, Math.min(1, intensity));
+    for (const [wordId, word] of wordSpecs) {
+      setWordWeight(wordNodes.get(wordId), word.typography);
+    }
   }
 });
+
+function setWordWeight(span, typography) {
+  span.style.setProperty('--cwi-wght', String(Math.round(400 + userIntensity * (typography.wght - 400))));
+  span.style.setProperty('--cwi-wdth', String(Math.round(100 + userIntensity * (typography.wdth - 100))));
+  span.style.setProperty('--cwi-grad', String(Math.round(userIntensity * typography.grad)));
+}
 
 function ingestSpec(spec) {
   const video = ensureVideoOverlay();
@@ -74,178 +92,80 @@ function ingestSpec(spec) {
   const vhPx = video.clientHeight / 100.0;
   hostOverlay.style.setProperty('--cwi-vh', `${vhPx.toFixed(3)}px`);
 
-  const k = userIntensity;
-  for (const w of spec.words || []) {
-    if (wordNodes.has(w.word_id)) {
-      if (!lockedWordIds.has(w.word_id)) {
-        const el = wordNodes.get(w.word_id);
-        if (el.textContent !== w.text) {
-          el.innerHTML = '';
-          const chars = [];
-          for (const ch of w.text) {
-            const charSpan = document.createElement('span');
-            charSpan.className = 'cwi-char';
-            charSpan.textContent = ch;
-            el.appendChild(charSpan);
-            chars.push(charSpan);
-          }
-          charNodes.set(w.word_id, chars);
-        }
-        el.style.setProperty('--cwi-speaker-color', w.speaker.color_hex);
-        wordSpecs.set(w.word_id, w);
-      }
-      continue;
+  const words = spec.words || [];
+  const whisper = words.length > 0 &&
+    words.reduce((sum, word) => sum + word.typography.crest_scale, 0) / words.length < 0.88;
+  for (const w of words) {
+    if (lockedWordIds.has(w.word_id)) continue;
+
+    let span = wordNodes.get(w.word_id);
+    if (!span) {
+      span = document.createElement('span');
+      span.className = 'cwi-word';
+      span.dataset.locale = spec.locale || 'en';
+      const ink = document.createElement('span');
+      ink.className = 'cwi-word-ink';
+      ink.style.color = NEUTRAL;
+      span.appendChild(ink);
+      captionBoxEl.appendChild(span);
+      wordNodes.set(w.word_id, span);
+      inkNodes.set(w.word_id, ink);
     }
 
-    const span = document.createElement('span');
-    span.className = 'cwi-word';
-    span.dataset.locale = spec.locale || 'en';
-
-    const chars = [];
-    for (const ch of w.text) {
-      const charSpan = document.createElement('span');
-      charSpan.className = 'cwi-char';
-      charSpan.textContent = ch;
-      charSpan.style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-      charSpan.style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
-      span.appendChild(charSpan);
-      chars.push(charSpan);
-    }
-    charNodes.set(w.word_id, chars);
-
+    inkNodes.get(w.word_id).textContent = w.text;
+    span.classList.toggle('cwi-word--whisper', whisper);
     span.style.setProperty('--cwi-speaker-color', w.speaker.color_hex);
-    // Neutral font variation axes during initial read-ahead
-    span.style.setProperty('--cwi-wght', '400');
-    span.style.setProperty('--cwi-wdth', '100');
-    span.style.setProperty('--cwi-grad', '0');
-
-    captionBoxEl.appendChild(span);
-    wordNodes.set(w.word_id, span);
+    setWordWeight(span, w.typography);
     wordSpecs.set(w.word_id, w);
-    wordPhases.set(w.word_id, 'unmounted');
+    wordPhases.delete(w.word_id);
   }
 }
 
 function tickOverlay() {
-  if (activeVideo && captionBoxEl && wordSpecs.size > 0) {
-    const currentMs = activeVideo.currentTime * 1000.0;
-    const k = userIntensity;
-
-    for (const [wordId, w] of wordSpecs.entries()) {
+  if (activeVideo && captionBoxEl) {
+    const currentMs = activeVideo.currentTime * 1000;
+    for (const [wordId, w] of wordSpecs) {
       const el = wordNodes.get(wordId);
-      if (!el) continue;
-
       if (currentMs > w.end_ms + 4000) {
         el.remove();
         wordNodes.delete(wordId);
-        charNodes.delete(wordId);
+        inkNodes.delete(wordId);
         wordSpecs.delete(wordId);
         wordPhases.delete(wordId);
-        continue;
-      }
-
-      const chars = charNodes.get(wordId) || [];
-      const prevPhase = wordPhases.get(wordId);
-
-      // STATE 1: Read-Ahead Layer (currentMs < w.start_ms)
-      if (currentMs < w.start_ms) {
         lockedWordIds.delete(wordId);
-        if (prevPhase !== 'pre') {
-          for (let i = 0; i < chars.length; i++) {
-            chars[i].style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-            chars[i].style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
-          }
-          el.style.setProperty('--cwi-wght', '400');
-          el.style.setProperty('--cwi-wdth', '100');
-          el.style.setProperty('--cwi-grad', '0');
-          wordPhases.set(wordId, 'pre');
-        }
         continue;
       }
 
-      lockedWordIds.add(wordId);
+      const ink = inkNodes.get(wordId);
+      const elapsed = currentMs - w.start_ms;
+      const duration = Math.max(MINIMUM_MS, w.end_ms - w.start_ms);
+      const phase = elapsed < 0 ? 'pre' : elapsed >= duration ? 'post' : 'active';
+      if (wordPhases.get(wordId) !== phase) {
+        wordPhases.set(wordId, phase);
+        ink.style.willChange = phase === 'active' ? 'transform' : 'auto';
+        if (phase === 'pre') lockedWordIds.delete(wordId);
+        else lockedWordIds.add(wordId);
+        if (phase !== 'active') {
+          ink.style.color = phase === 'pre' ? NEUTRAL : SPEAKER;
+          ink.style.transform = '';
+        }
+      }
+      if (phase !== 'active') continue;
+
       const t = w.typography;
-
-      // STATE 3: Post-Onset / Completed Word (currentMs >= w.end_ms)
-      if (currentMs >= w.end_ms) {
-        if (prevPhase !== 'post') {
-          for (let i = 0; i < chars.length; i++) {
-            chars[i].style.color = 'var(--cwi-speaker-color, #4FC3F7)';
-            chars[i].style.transform = 'translate3d(0, 0em, 0) scale3d(1, 1, 1)';
-          }
-          el.style.setProperty('--cwi-wght', `${Math.round(400 + k * (t.wght - 400))}`);
-          el.style.setProperty('--cwi-wdth', `${Math.round(100 + k * (t.wdth - 100))}`);
-          el.style.setProperty('--cwi-grad', `${Math.round(k * t.grad)}`);
-          wordPhases.set(wordId, 'post');
-        }
-        continue;
-      }
-
-      // STATE 2: Active Word - Traveling Wave Packet across Characters (00:52 Synchronization)
-      wordPhases.set(wordId, 'active');
-      const dur = Math.max(80, w.duration_ms);
-      const progress = Math.max(0.0, Math.min(1.0, (currentMs - w.start_ms) / dur));
-      const numChars = chars.length;
-      const sPeak = 1.0 + k * Math.max(0.15, (t.crest_scale * t.pop_scale - 1.0));
-      const holdPeakEm = k * (t.hold_lift_em || 0.0);
-      const sigma = Math.max(0.18, 1.2 / Math.max(1, numChars));
-
-      // Lock typography parameters upon active onset
-      el.style.setProperty('--cwi-wght', `${Math.round(400 + k * (t.wght - 400))}`);
-      el.style.setProperty('--cwi-wdth', `${Math.round(100 + k * (t.wdth - 100))}`);
-      el.style.setProperty('--cwi-grad', `${Math.round(k * t.grad)}`);
-
-      // Detect if word is shouting (high vocal intensity / all-caps / exclamation / high crest scale)
-      const cleanTxt = (w.text || '').replace(/[^a-zA-Z]/g, '');
-      const isAllCaps = cleanTxt.length > 1 && cleanTxt === cleanTxt.toUpperCase();
-      const hasExclamation = (w.text || '').endsWith('!');
-      const isHighCrest = t && (t.crest_scale >= 1.30);
-      const isHighProsody = w.prosody && (w.prosody.rms_db >= -18.0 && w.prosody.prominence_score >= 0.70);
-      const isShout = isAllCaps || hasExclamation || isHighCrest || isHighProsody;
-
-      if (isShout) {
-        // SHOUT WORD: Entire word zooms in and zooms out synchronously according to timings (no wave format)
-        const sShoutPeak = 1.0 + k * Math.max(0.25, (t.crest_scale * 1.20 - 1.0));
-        const zoomEnvelope = Math.pow(Math.sin(progress * Math.PI), 0.75);
-        const wordScale = 1.0 + (sShoutPeak - 1.0) * zoomEnvelope;
-        const yLiftEm = holdPeakEm * Math.sin(progress * Math.PI);
-
-        for (let i = 0; i < numChars; i++) {
-          const charEl = chars[i];
-          const ch = charEl.textContent || '';
-          const isPunct = /^[.,\/#!$%\^&\*;:{}=\-_`~()]$/.test(ch);
-          const charScale = isPunct ? 1.0 : wordScale;
-
-          charEl.style.transform = `translate3d(0, ${yLiftEm.toFixed(4)}em, 0) scale3d(${charScale.toFixed(4)}, ${charScale.toFixed(4)}, 1)`;
-          charEl.style.color = 'var(--cwi-speaker-color, #4FC3F7)';
-        }
-      } else {
-        // NORMAL WORD: Traveling wave packet across characters (progressive phonetic wipe)
-        for (let i = 0; i < numChars; i++) {
-          const charEl = chars[i];
-          const tau = (i + 0.5) / Math.max(1, numChars);
-          const dist = tau - progress;
-          const wave = Math.exp(-(dist * dist) / (2.0 * sigma * sigma));
-
-          const ch = charEl.textContent || '';
-          const isPunct = /^[.,\/#!$%\^&\*;:{}=\-_`~()]$/.test(ch);
-
-          // Zero-latency attack: wave starts immediately with voice onset
-          const charScale = isPunct ? 1.0 : (1.0 + (sPeak - 1.0) * wave);
-          const yLiftEm = holdPeakEm * Math.sin(progress * Math.PI) * wave;
-
-          charEl.style.transform = `translate3d(0, ${yLiftEm.toFixed(4)}em, 0) scale3d(${charScale.toFixed(4)}, ${charScale.toFixed(4)}, 1)`;
-
-          // Horizontal color wipe strictly triggers as progress reaches character phonetic threshold
-          // Character 0 turns speaker color instantly at progress >= 0.0 (exact voice onset)
-          const charActivationThreshold = i / Math.max(1, numChars);
-          if (progress >= charActivationThreshold) {
-            charEl.style.color = 'var(--cwi-speaker-color, #4FC3F7)';
-          } else {
-            charEl.style.color = 'var(--cwi-readahead-color, #B0B5BC)';
-          }
-        }
-      }
+      const whisper = el.classList.contains('cwi-word--whisper');
+      const peak = t.crest_scale * (t.crest_scale >= 1 ? t.pop_scale : 1);
+      const target = whisper ? Math.min(1.05, Math.max(0.96, peak))
+        : Math.min(1.72, Math.max(0.76, peak));
+      const ramp = Math.min(RAMP_MS, duration / 2);
+      const progress = Math.min(elapsed / ramp, (duration - elapsed) / ramp, 1);
+      const envelope = progress * progress * (3 - 2 * progress);
+      const scale = 1 + userIntensity * (target - 1) * envelope;
+      const lift = whisper ? 0 : userIntensity * (t.hold_lift_em ?? 0) * envelope;
+      ink.style.transform = 'translateY(' + lift.toFixed(4) + 'em) scale(' + scale.toFixed(4) + ')';
+      const tint = Math.min(1, elapsed / TINT_MS);
+      ink.style.color = tint === 0 ? NEUTRAL : tint === 1 ? SPEAKER
+        : 'color-mix(in srgb, ' + NEUTRAL + ', ' + SPEAKER + ' ' + (tint * 100).toFixed(2) + '%)';
     }
   }
   requestAnimationFrame(tickOverlay);

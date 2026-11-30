@@ -369,10 +369,10 @@ def test_dual_clock_read_ahead_and_immutability(word_start_ms: int):
 
 
 # ---------------------------------------------------------------------------
-# GROUP 5: ASS Subtitle Export & Karaoke Tag Verification (32 cases)
+# GROUP 5: ASS Subtitle Export & Timed Tint Verification (32 cases)
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("dur_ms", range(100, 1700, 50))
-def test_ass_compiler_karaoke_and_box_tags(dur_ms: int):
+def test_ass_compiler_timed_tint_and_box_tags(dur_ms: int):
     prosody = ProsodyMetrics(
         rms_db=-10.0,
         f0_word_hz=120.0,
@@ -399,9 +399,8 @@ def test_ass_compiler_karaoke_and_box_tags(dur_ms: int):
         ],
     )
     ass_text = compile_captionspec_to_ass([spec])
-    assert "&H1A000000&" in ass_text  # 90% opaque black box
-    assert f"\\kf{max(1, dur_ms // 10)}" in ass_text
-    assert "\\1c&H00F7C34F&" in ass_text
+    assert "&H14000000&" in ass_text  # 92% opaque sharp cinema box (BorderStyle 4)
+    assert "\\1c&H00FFFFFF&\\t(1750,1820,\\1c&H00F7C34F&)" in ass_text
     assert "<|BGM|>" in ass_text
 
 

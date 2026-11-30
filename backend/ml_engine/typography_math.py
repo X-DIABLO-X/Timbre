@@ -101,8 +101,9 @@ def compute_typography_spec(
     shout_db = stats.shout_rms_db
     deadband = max(0.0, stats.deadband_db)
 
-    # Conversational baseline anchor: at normal dialogue volume with baseline prominence,
-    # alpha_eff == 0.58 so raw_crest == 1.00 (neither shrunken to whisper nor blown up to shout).
+    # Conversational baseline anchor: at normal dialogue volume with baseline prominence
+    # (prominence_score <= 0.25), prom_boost == 0.0 and alpha_eff == 0.58 so raw_crest == 1.00
+    # (eliminating upward baseline bias on normal conversational speech).
     ALPHA_MEDIAN = 0.58 / 0.85  # ~0.68235
 
     if prosody.rms_db < med_db - deadband:
@@ -116,7 +117,8 @@ def compute_typography_spec(
     else:
         alpha_loud = ALPHA_MEDIAN
 
-    alpha_eff = clip(0.85 * alpha_loud + 0.15 * prosody.prominence_score, 0.0, 1.0)
+    prom_boost = clip((prosody.prominence_score - 0.25) / 0.75, 0.0, 1.0)
+    alpha_eff = clip(0.85 * alpha_loud + 0.15 * prom_boost, 0.0, 1.0)
 
     if alpha_eff <= 0.58:
         raw_crest = 0.72 + (alpha_eff / 0.58) * (1.00 - 0.72)

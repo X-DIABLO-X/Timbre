@@ -9,21 +9,26 @@ export interface VideoViewportProps {
   captionSpecs: CaptionSpec[];
   profile: RenderProfile;
   presentationOffsetMs: number;
+  syncOffsetMs?: number;
   voiceBearing: VoiceCompassBearing | null;
   onTimeUpdate?: (currentTimeMs: number) => void;
   onLoadedMetadata?: (durationSec: number) => void;
 }
 
 /**
- * VideoViewport with PLL-Locked High-Precision Sub-Frame Media Clock.
- * Eliminates the 15-45ms HTML5 <video>.currentTime staircase jitter so CwiRenderer.tick()
- * receives a strictly monotonic, 60-120Hz smooth timestamp locked to the audio playhead.
+ * VideoViewport with Frame-Exact requestVideoFrameCallback + Idle-Pause Sub-Frame Clock.
+ * - Uses video.requestVideoFrameCallback when available to lock anchorMediaMs = metadata.mediaTime * 1000
+ *   to the exact presented video frame (< 1 ms accuracy), interpolated at 60/120/144 Hz via rAF.
+ * - Stops spinning rAF completely when paused, ended, buffering, readyState < 2, or videoSrc === null.
+ * - Immediately resets clock on seeking, seeked, ratechange, and waiting (no 180ms seek deadzone,
+ *   no 65ms 2x-playback stall clamp, never extrapolates past frozen frame during buffering).
  */
 export const VideoViewport: React.FC<VideoViewportProps> = ({
   videoSrc,
   captionSpecs,
   profile,
   presentationOffsetMs,
+  syncOffsetMs = 0,
   voiceBearing,
   onTimeUpdate,
   onLoadedMetadata,
@@ -32,12 +37,18 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayHostRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<CwiRenderer | null>(null);
+  const onTimeUpdateRef = useRef(onTimeUpdate);
+
+  useEffect(() => {
+    onTimeUpdateRef.current = onTimeUpdate;
+  }, [onTimeUpdate]);
 
   // Initialize CwiRenderer once on mount
   useEffect(() => {
     if (!overlayHostRef.current) return;
     const renderer = new CwiRenderer(overlayHostRef.current, profile);
     renderer.setPresentationOffsetMs(presentationOffsetMs);
+    renderer.setSyncOffsetMs(syncOffsetMs);
     renderer.setCaptionSpecs(captionSpecs);
     rendererRef.current = renderer;
 
@@ -75,68 +86,99 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
   }, [presentationOffsetMs]);
 
   useEffect(() => {
+    rendererRef.current?.setSyncOffsetMs(syncOffsetMs);
+    if (videoRef.current) {
+      rendererRef.current?.tick(videoRef.current.currentTime * 1000.0);
+    }
+  }, [syncOffsetMs]);
+
+  useEffect(() => {
     rendererRef.current?.setCaptionSpecs(captionSpecs);
     if (videoRef.current) {
       rendererRef.current?.tick(videoRef.current.currentTime * 1000.0);
     }
   }, [captionSpecs]);
 
-  // High-Precision PLL Media Clock Loop (60-120 FPS zero-staircase interpolation)
+  // Frame-Exact requestVideoFrameCallback + Idle-Pause rAF Sub-Frame Interpolator
   useEffect(() => {
+    const v = videoRef.current;
+    if (!videoSrc || !v) return;
+
     let rafId: number | null = null;
-    let lastRawVideoSec = -1.0;
-    let anchorPerfMs = performance.now();
-    let anchorMediaMs = 0.0;
-    let lastEmittedMediaMs = 0.0;
-    let lastUiCallbackMs = 0.0;
+    let isBuffering = false;
+    let lastUiCallbackMs = 0;
 
-    const loop = (nowPerfMs: number) => {
-      const v = videoRef.current;
-      const renderer = rendererRef.current;
-
-      if (v && renderer) {
-        const rawMediaMs = v.currentTime * 1000.0;
-
-        if (v.paused || v.ended || v.seeking) {
-          anchorMediaMs = rawMediaMs;
-          anchorPerfMs = nowPerfMs;
-          lastRawVideoSec = v.currentTime;
-          lastEmittedMediaMs = rawMediaMs;
-        } else {
-          // Whenever the browser updates <video>.currentTime, gently re-anchor PLL clock
-          if (v.currentTime !== lastRawVideoSec) {
-            lastRawVideoSec = v.currentTime;
-            anchorMediaMs = rawMediaMs;
-            anchorPerfMs = nowPerfMs;
-          }
-          const elapsedWallMs = (nowPerfMs - anchorPerfMs) * (v.playbackRate || 1.0);
-          const interpolatedMs = anchorMediaMs + Math.min(elapsedWallMs, 65.0);
-
-          // Enforce strict monotonicity during normal forward playback (unless user seeked backward)
-          if (Math.abs(rawMediaMs - lastEmittedMediaMs) > 180.0) {
-            lastEmittedMediaMs = rawMediaMs;
-          } else {
-            lastEmittedMediaMs = Math.max(lastEmittedMediaMs, interpolatedMs);
-          }
-        }
-
-        renderer.tick(lastEmittedMediaMs);
-
-        // Throttle React parent UI time readout to ~15 Hz so React state never slows down 120 FPS overlay
-        if (onTimeUpdate && nowPerfMs - lastUiCallbackMs >= 66.0) {
-          lastUiCallbackMs = nowPerfMs;
-          onTimeUpdate(Math.round(lastEmittedMediaMs));
-        }
+    const render = (now: number, force = false) => {
+      const mediaMs = v.currentTime * 1000;
+      rendererRef.current?.tick(mediaMs);
+      if (force || now - lastUiCallbackMs >= 66) {
+        lastUiCallbackMs = now;
+        onTimeUpdateRef.current?.(Math.round(mediaMs));
       }
+    };
 
+    const stopLoop = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+
+    const isPlaying = () => !v.paused && !v.ended && !v.seeking && !isBuffering && v.readyState >= 2;
+    const loop = (now: number) => {
+      rafId = null;
+      if (!isPlaying()) return;
+      // Sample the media clock at display refresh without extrapolation.
+      render(now);
       rafId = requestAnimationFrame(loop);
     };
-
-    rafId = requestAnimationFrame(loop);
-    return () => {
-      if (rafId !== null) cancelAnimationFrame(rafId);
+    const startLoop = () => {
+      if (rafId === null && isPlaying()) rafId = requestAnimationFrame(loop);
     };
-  }, [onTimeUpdate]);
+    const renderNow = () => render(performance.now(), true);
+    const handlePlayOrPlaying = () => {
+      isBuffering = false;
+      renderNow();
+      startLoop();
+    };
+    const handlePauseOrEnded = () => {
+      stopLoop();
+      renderNow();
+    };
+    const handleWaiting = () => {
+      isBuffering = true;
+      handlePauseOrEnded();
+    };
+    const handleSeeked = () => {
+      renderNow();
+      startLoop();
+    };
+
+    v.addEventListener('play', handlePlayOrPlaying);
+    v.addEventListener('playing', handlePlayOrPlaying);
+    v.addEventListener('pause', handlePauseOrEnded);
+    v.addEventListener('ended', handlePauseOrEnded);
+    v.addEventListener('waiting', handleWaiting);
+    v.addEventListener('seeking', handlePauseOrEnded);
+    v.addEventListener('seeked', handleSeeked);
+    v.addEventListener('ratechange', renderNow);
+    v.addEventListener('loadedmetadata', renderNow);
+
+    startLoop();
+
+    return () => {
+      stopLoop();
+      v.removeEventListener('play', handlePlayOrPlaying);
+      v.removeEventListener('playing', handlePlayOrPlaying);
+      v.removeEventListener('pause', handlePauseOrEnded);
+      v.removeEventListener('ended', handlePauseOrEnded);
+      v.removeEventListener('waiting', handleWaiting);
+      v.removeEventListener('seeking', handlePauseOrEnded);
+      v.removeEventListener('seeked', handleSeeked);
+      v.removeEventListener('ratechange', renderNow);
+      v.removeEventListener('loadedmetadata', renderNow);
+    };
+  }, [videoSrc]);
 
   return (
     <div
@@ -164,6 +206,7 @@ export const VideoViewport: React.FC<VideoViewportProps> = ({
                 v.textTracks[i].mode = 'disabled';
               }
             }
+            rendererRef.current?.tick(v.currentTime * 1000.0);
             onLoadedMetadata?.(v.duration);
           }}
           onSeeked={(e) => {

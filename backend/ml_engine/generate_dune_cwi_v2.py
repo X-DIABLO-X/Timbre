@@ -47,6 +47,34 @@ SPEAKER_PALETTE: Dict[str, Dict[str, object]] = {
     "SPK_12": {"name": "Dr. Liet Kynes", "color": "#26C6DA", "bearing": 40.0},
 }
 
+FUNCTION_WORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "of",
+        "to",
+        "in",
+        "on",
+        "at",
+        "by",
+        "for",
+        "with",
+        "from",
+        "is",
+        "are",
+        "was",
+        "be",
+        "and",
+        "or",
+        "but",
+        "that",
+        "this",
+        "it",
+        "its",
+    }
+)
+
 
 
 def parse_srt_time(ts_str: str) -> int:
@@ -135,7 +163,10 @@ def word_similarity(w1: str, w2: str) -> float:
 
 
 def align_tokens_dp(
-    card_words: List[str], whisper_words: List[Dict[str, object]]
+    card_words: List[str],
+    whisper_words: List[Dict[str, object]],
+    seg_start_ms: Optional[int] = None,
+    seg_end_ms: Optional[int] = None,
 ) -> List[Optional[Dict[str, object]]]:
     N = len(card_words)
     M = len(whisper_words)
@@ -148,17 +179,33 @@ def align_tokens_dp(
     back = [[(0, 0)] * (M + 1) for _ in range(N + 1)]
 
     for j in range(M + 1):
-        dp[0][j] = 0
+        dp[0][j] = 0.0
     for i in range(1, N + 1):
         dp[i][0] = -0.5 * i
         back[i][0] = (i - 1, 0)
 
+    seg_dur = max(200, (seg_end_ms - seg_start_ms)) if (seg_start_ms is not None and seg_end_ms is not None) else None
+
     for i in range(1, N + 1):
         cw = card_words[i - 1]
+        expected_mid = (
+            seg_start_ms + ((i - 0.5) / max(1, N)) * seg_dur
+            if (seg_start_ms is not None and seg_dur is not None)
+            else None
+        )
         for j in range(1, M + 1):
-            ww = str(whisper_words[j - 1].get("raw_word", whisper_words[j - 1].get("text", "")))
+            ww_dict = whisper_words[j - 1]
+            ww = str(ww_dict.get("raw_word", ww_dict.get("text", "")))
             sim = word_similarity(cw, ww)
-            match_score = 3.0 if sim >= 0.85 else -5.0
+            if sim >= 0.85:
+                # Temporal proximity preference prevents stealing identical common words ("the", "you") from 3-4s away
+                time_pen = 0.0
+                if expected_mid is not None:
+                    w_mid = 0.5 * (int(ww_dict["start_ms"]) + int(ww_dict["end_ms"]))
+                    time_pen = min(1.8, 0.35 * abs(w_mid - expected_mid) / 1000.0)
+                match_score = 3.0 * sim - time_pen
+            else:
+                match_score = -5.0
 
             score1 = dp[i - 1][j - 1] + match_score
             score2 = dp[i][j - 1] - 0.1
@@ -176,7 +223,8 @@ def align_tokens_dp(
             dp[i][j] = best_score
             back[i][j] = best_prev
 
-    best_j = max(range(1, M + 1), key=lambda j: dp[N][j])
+    # Include j = 0 so zero-match traceback is allowed when all candidates are spurious
+    best_j = max(range(0, M + 1), key=lambda j: dp[N][j])
     curr_i, curr_j = N, best_j
     alignment: List[Optional[Dict[str, object]]] = [None] * N
     while curr_i > 0 and curr_j > 0:
@@ -221,59 +269,66 @@ def fill_unmatched_words(
     first_idx = next(i for i, s in enumerate(spans) if s is not None)
     last_idx = max(i for i, s in enumerate(spans) if s is not None)
 
-    # Fill leading unmatched words backward before first_idx
+    # Fill leading unmatched words backward before first_idx (clamped >= 0)
     if first_idx > 0:
         first_s = spans[first_idx][0]  # type: ignore
         curr_e = first_s
         for i in range(first_idx - 1, -1, -1):
             cw = card_words[i]
             syl = estimate_word_syllables(cw)
-            dur = max(180, syl * 180)
-            s = curr_e - dur
-            spans[i] = (s, curr_e)
-            curr_e = s - 15
+            dur = max(140, syl * 180)
+            s = max(0, curr_e - dur)
+            spans[i] = (s, max(s + 80, curr_e))
+            curr_e = max(0, s - 15)
 
-    # Fill trailing unmatched words forward after last_idx
+    # Fill trailing unmatched words forward after last_idx (bounded near seg_end_ms)
     if last_idx < N - 1:
         curr_s = spans[last_idx][1]  # type: ignore
-        for i in range(last_idx + 1, N):
-            cw = card_words[i]
-            syl = estimate_word_syllables(cw)
-            dur = max(180, syl * 180)
+        rem_budget = max(0, (seg_end_ms + 400) - curr_s)
+        rem_weights = [estimate_word_syllables(card_words[k]) for k in range(last_idx + 1, N)]
+        tot_rw = max(1e-5, sum(rem_weights))
+        for k, wt in zip(range(last_idx + 1, N), rem_weights):
+            if rem_budget >= (N - 1 - last_idx) * 140:
+                dur = max(140, min(500, int(rem_budget * (wt / tot_rw))))
+            else:
+                dur = max(140, wt * 170)
             e = curr_s + dur
-            spans[i] = (curr_s, e)
+            spans[k] = (curr_s, e)
             curr_s = e + 15
 
-    # Fill interior gaps between first_idx and last_idx
+    # Fill interior gaps between first_idx and last_idx WITHOUT pushing Whisper-matched words
     for i in range(first_idx + 1, last_idx):
         if spans[i] is None:
             prev_e = spans[i - 1][1]  # type: ignore
             next_m = next(k for k in range(i + 1, last_idx + 1) if spans[k] is not None)
             next_s = spans[next_m][0]  # type: ignore
             unmatched_count = next_m - i
-            avail_gap = next_s - prev_e
+            avail_gap = max(0, next_s - prev_e)
             weights = [estimate_word_syllables(card_words[k]) for k in range(i, next_m)]
             tot_w = max(1e-5, sum(weights))
             curr = prev_e
             for k, wt in zip(range(i, next_m), weights):
-                if avail_gap >= unmatched_count * 160:
-                    dur = max(160, int(avail_gap * (wt / tot_w)))
+                if avail_gap >= unmatched_count * 60:
+                    dur = max(60, int(avail_gap * (wt / tot_w)))
                 else:
-                    dur = max(160, wt * 160)
-                spans[k] = (curr, curr + dur)
-                curr += dur
+                    dur = max(50, avail_gap // max(1, unmatched_count))
+                end_k = min(next_s, curr + dur) if next_s > curr else curr + max(50, dur)
+                spans[k] = (curr, max(curr + 40, end_k))
+                curr = spans[k][1]  # type: ignore
 
-    # Monotonic order and minimum duration check (strictly no cramming <= 85ms)
+    # Monotonic order check (preserve Whisper-matched starts whenever possible)
     result: List[Tuple[int, int]] = []
     for i in range(N):
         s, e = spans[i]  # type: ignore
-        dur = max(140, e - s)
+        s = max(0, s)
+        min_dur = 80 if alignment[i] is not None else 60
+        dur = max(min_dur, e - s)
         if i > 0:
             prev_e = result[i - 1][1]
             if s < prev_e:
                 s = prev_e
-                e = s + dur
-        result.append((s, max(s + 140, e)))
+                e = max(s + min_dur, e)
+        result.append((s, max(s + min_dur, e)))
 
     return result
 
@@ -311,8 +366,18 @@ def extract_all_acoustic_words(
     if not Path(wav_path).exists():
         return []
 
-    print("[CWI] Extracting 10/10 time-perfect acoustic words directly from audio using faster-whisper base.en...")
-    model = WhisperModel("base.en", device="cpu", compute_type="int8")
+    try:
+        import torch
+        use_cuda = torch.cuda.is_available()
+    except Exception:
+        use_cuda = False
+
+    if use_cuda:
+        print("[CWI] Extracting acoustic words on CUDA GPU using faster-whisper small.en (float16)...")
+        model = WhisperModel("small.en", device="cuda", compute_type="float16")
+    else:
+        print("[CWI] Extracting acoustic words on CPU using faster-whisper base.en (int8)...")
+        model = WhisperModel("base.en", device="cpu", compute_type="int8")
 
     info = sf.info(wav_path)
     sr = info.samplerate
@@ -355,7 +420,11 @@ def extract_all_acoustic_words(
                 audio_chunk = audio_chunk.mean(axis=1)
 
             segments, _ = model.transcribe(
-                audio_chunk, word_timestamps=True, language="en"
+                audio_chunk,
+                word_timestamps=True,
+                language="en",
+                initial_prompt=prompt[:400],
+                condition_on_previous_text=False,
             )
             for s in segments:
                 for w in (s.words or []):
@@ -371,6 +440,19 @@ def extract_all_acoustic_words(
                                 "source": "windowed_v2",
                             }
                         )
+
+        # Deduplicate overlapping dialogue window boundary words & sort chronologically
+        all_words.sort(key=lambda x: (int(x["start_ms"]), -float(x.get("prob", 0.0))))
+        deduped: List[Dict[str, object]] = []
+        for w in all_words:
+            if deduped:
+                prev = deduped[-1]
+                if prev["text"] == w["text"] and abs(int(w["start_ms"]) - int(prev["start_ms"])) <= 180:
+                    if float(w.get("prob", 0.0)) > float(prev.get("prob", 0.0)):
+                        deduped[-1] = w
+                    continue
+            deduped.append(w)
+        all_words = deduped
     else:
         for b_start in range(0, total_sec, block_sec):
             b_end = min(total_sec, b_start + block_sec)
@@ -436,7 +518,9 @@ def align_words_to_acoustic_waveform(
             if win_min <= int(w["start_ms"]) <= win_max
         ]
         if candidates:
-            alignment = align_tokens_dp(raw_words, candidates)
+            alignment = align_tokens_dp(
+                raw_words, candidates, seg_start_ms=seg_start_ms, seg_end_ms=seg_end_ms
+            )
 
             # Spurious token match rejection (prevents cross-card token stealing)
             matched_indices = [i for i, a in enumerate(alignment) if a is not None]
@@ -491,102 +575,200 @@ def detect_card_acoustic_onset(
     w_start: int,
     w_end: int,
 ) -> int:
-    """
-    Detects true acoustic vocal onset in the vicinity of word[0].start_ms.
-    Uses high-pass filtering (80Hz cutoff) and sustained short-time energy tracking.
-    Prevents subtitle character highlighting before the speaker vocalizes.
-    Extended search window (up to +1600ms) handles dramatic pauses and silence padding.
-    """
-    s_sec = max(0.0, (w_start - 300) / 1000.0)
-    e_sec = min(len(audio) / sr, max((w_end + 1200) / 1000.0, (w_start + 2600) / 1000.0))
-    s_idx = int(s_sec * sr)
-    e_idx = int(e_sec * sr)
-    num_f = e_idx - s_idx
-    if num_f < 320:
+    """Find delayed speech inside an unusually long first-word alignment."""
+    if w_end - w_start < 400:
         return w_start
 
-    chunk = audio[s_idx:e_idx]
-    sos = scipy.signal.butter(4, 80.0, btype="highpass", fs=sr, output="sos")
-    chunk_hp = scipy.signal.sosfilt(sos, chunk)
-
-    hop = int(sr * 0.010)  # 10ms hop
-    win = int(sr * 0.025)  # 25ms window
-    if len(chunk_hp) < win:
+    hop = max(1, round(sr * 0.010))
+    chunk = audio[w_start * sr // 1000 : (w_end + 30) * sr // 1000]
+    if len(chunk) < 12 * hop:
         return w_start
 
-    rms = librosa.feature.rms(y=chunk_hp, frame_length=win, hop_length=hop)[0]
-    times_ms = [int(s_sec * 1000 + i * 10) for i in range(len(rms))]
-
-    noise_floor = float(np.percentile(rms, 25))
-    peak_rms = float(np.percentile(rms, 95))
-    dynamic_range = peak_rms - noise_floor
-    if dynamic_range < 0.003:
+    band = scipy.signal.butter(
+        4, [180, min(3500, sr * 0.45)], btype="bandpass", fs=sr, output="sos"
+    )
+    filtered = scipy.signal.sosfilt(band, chunk)
+    frames = filtered[: len(filtered) // hop * hop].reshape(-1, hop)
+    rms = np.sqrt(np.mean(frames**2, axis=1))
+    floor = float(np.percentile(rms, 20))
+    peak = float(np.percentile(rms, 95))
+    threshold = max(2.5 * floor, 0.30 * peak, 1e-4)
+    if peak < 4 * floor:
         return w_start
 
-    thresh = noise_floor + 0.16 * max(0.005, dynamic_range)
-
-    # Search for sustained acoustic vocal energy in [w_start - 80, max(w_end + 800, w_start + 2400)]
-    max_search = max(w_end + 800, w_start + 2400)
-    cands = []
-    for i in range(len(rms) - 2):
-        t = times_ms[i]
-        if (w_start - 80 <= t <= max_search):
-            # 3 consecutive frames above threshold or 2 frames with strong energy
-            if (rms[i] >= thresh and rms[i + 1] >= thresh and rms[i + 2] >= thresh) or \
-               (rms[i] >= thresh * 1.5 and rms[i + 1] >= thresh * 1.5):
-                cands.append(t)
-
-    if cands:
-        # Step back 20-30ms to catch leading consonant burst if present
-        first_cand = cands[0]
-        cand_idx = next((i for i, t in enumerate(times_ms) if t == first_cand), 0)
-        for b in range(max(0, cand_idx - 3), cand_idx):
-            if rms[b] >= thresh * 0.8:
-                return times_ms[b]
-        return first_cand
+    # Ignore brief transients. Keep the candidate inside the word, with
+    # a short tail for confirming activity near its existing end.
+    active = rms >= threshold
+    for i, frame in enumerate(np.lib.stride_tricks.sliding_window_view(active, 8)):
+        onset = w_start + i * 10
+        if onset > w_end - 60:
+            break
+        if frame[0] and np.count_nonzero(frame) >= 6:
+            return onset if i >= 10 else w_start
     return w_start
 
 
-def snap_card_words_to_acoustic_onset(
+def refine_word_boundaries_acoustic(
+    audio: np.ndarray,
+    sr: int,
     word_spans: List[Tuple[int, int]],
-    acoustic_onset_ms: int,
-    min_word_dur_ms: int = 140,
+    min_word_dur_ms: int = 60,
+    first_start_floor_ms: int = 0,
 ) -> List[Tuple[int, int]]:
     """
-    Snaps word_spans[0][0] forward to acoustic_onset_ms when premature lead > 40ms is detected.
-    Preserves minimum word durations (>= 140ms) and monotonicity across all words in the card.
+    Per-word sub-10ms acoustic boundary refinement for EVERY word in a card
+    (including Whisper-matched words).
+    Uses a zero-phase bandpass [85 Hz, 4000 Hz] 5ms-hop RMS + positive spectral-flux
+    onset envelope around [w_start - 70ms, w_end + 70ms]:
+      - Premature highlight (w_start in silence): snaps forward to the exact 5ms vocal onset
+        (stepping back up to 10ms for leading plosive/fricative consonant energy).
+      - Late highlight (w_start after vocal burst started): pulls backward up to 60ms
+        (clamped to >= prev_word_end) to hit the exact vocal attack.
+      - Gently trims dead trailing silence (up to 50ms) so subsequent words are never blocked.
+      - Strictly enforces monotonicity (w[i].start_ms >= w[i-1].end_ms),
+        dur >= min_word_dur_ms (60ms), and non-negative timestamps.
     """
     if not word_spans:
         return []
 
-    w0_s = word_spans[0][0]
-    lead = acoustic_onset_ms - w0_s
-    if lead <= 40:
+    n_words = len(word_spans)
+    total_ms = int((len(audio) * 1000) // max(1, sr))
+    if len(audio) < int(sr * 0.04) or total_ms <= 0:
+        out_fallback: List[Tuple[int, int]] = []
+        for i, (s, e) in enumerate(word_spans):
+            prev_e = out_fallback[i - 1][1] if i > 0 else 0
+            ns = max(0, prev_e, int(s))
+            ne = max(ns + min_word_dur_ms, int(e))
+            out_fallback.append((ns, ne))
+        return out_fallback
+
+    pad_ms = 120
+    win_s_ms = max(0, int(word_spans[0][0]) - pad_ms)
+    win_e_ms = min(total_ms, int(word_spans[-1][1]) + pad_ms)
+    s_idx = max(0, int((win_s_ms / 1000.0) * sr))
+    e_idx = min(len(audio), int((win_e_ms / 1000.0) * sr))
+    chunk = np.asarray(audio[s_idx:e_idx], dtype=np.float32)
+
+    hop = max(1, int(round(sr * 0.005)))  # 5ms hop (80 samples @ 16kHz)
+    win = max(hop, int(round(sr * 0.015)))  # 15ms window (240 samples @ 16kHz)
+    if len(chunk) < win + hop * 2:
+        out_short: List[Tuple[int, int]] = []
+        for i, (s, e) in enumerate(word_spans):
+            prev_e = out_short[i - 1][1] if i > 0 else 0
+            ns = max(0, prev_e, int(s))
+            ne = max(ns + min_word_dur_ms, int(e))
+            out_short.append((ns, ne))
+        return out_short
+
+    # Zero-phase bandpass [85 Hz, 4000 Hz] isolates vocal fundamentals & formants
+    nyq = 0.5 * sr
+    hi_hz = min(4000.0, nyq * 0.95)
+    sos = scipy.signal.butter(4, [85.0, hi_hz], btype="bandpass", fs=sr, output="sos")
+    try:
+        yf = scipy.signal.sosfiltfilt(sos, chunk).astype(np.float32, copy=False)
+    except Exception:
+        yf = scipy.signal.sosfilt(sos, chunk).astype(np.float32, copy=False)
+
+    # 5ms-hop RMS envelope
+    frames = np.lib.stride_tricks.sliding_window_view(yf, win)[::hop]
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    n_frames = len(rms)
+    if n_frames < 4:
         return word_spans
 
-    if len(word_spans) == 1:
-        s, e = word_spans[0]
-        new_s = acoustic_onset_ms
-        new_e = max(new_s + min_word_dur_ms, e)
-        return [(new_s, new_e)]
+    # 5ms-hop positive spectral-flux onset envelope
+    n_fft = 1 << (win - 1).bit_length()
+    stft_mag = np.abs(
+        librosa.stft(yf, n_fft=n_fft, hop_length=hop, win_length=win, center=False)
+    )
+    log_mag = np.log1p(100.0 * stft_mag)
+    flux_raw = np.maximum(0.0, np.diff(log_mag, axis=1, prepend=log_mag[:, :1])).mean(axis=0)
+    if len(flux_raw) >= n_frames:
+        flux = flux_raw[:n_frames]
+    else:
+        flux = np.pad(flux_raw, (0, n_frames - len(flux_raw)), mode="edge")
 
-    new_spans: List[Tuple[int, int]] = []
-    w0_s, w0_e = word_spans[0]
-    new_w0_s = acoustic_onset_ms
-    new_w0_e = max(new_w0_s + min_word_dur_ms, w0_e)
-    new_spans.append((new_w0_s, new_w0_e))
+    refined: List[Tuple[int, int]] = []
+    for i in range(n_words):
+        w_start = max(0, int(word_spans[i][0]))
+        w_end = max(w_start + min_word_dur_ms, int(word_spans[i][1]))
+        prev_end = refined[i - 1][1] if i > 0 else first_start_floor_ms
 
-    cur_end = new_w0_e
-    for i in range(1, len(word_spans)):
-        s, e = word_spans[i]
-        dur = max(min_word_dur_ms, e - s)
-        if s < cur_end:
-            s = cur_end
-            e = s + dur
-        new_spans.append((s, e))
-        cur_end = e
+        f0 = max(0, int((w_start - 70 - win_s_ms) // 5))
+        f1 = min(n_frames, int((w_end + 70 - win_s_ms) // 5) + 1)
 
-    return new_spans
+        new_start = w_start
+        new_end = w_end
+
+        if f1 > f0 + 3:
+            seg_rms = rms[f0:f1]
+            seg_flux = flux[f0:f1]
+            peak = float(np.max(seg_rms))
+            if peak >= 1e-4:
+                noise_floor = float(np.percentile(seg_rms, 15))
+                thr = max(noise_floor * 2.2, peak * 0.14)
+                flux_med = float(np.median(seg_flux))
+                flux_thr = max(flux_med * 1.8, float(np.percentile(seg_flux, 75)))
+
+                idx_s = max(0, min(n_frames - 1, int(round((w_start - win_s_ms) / 5.0))))
+                lo_ms = max(0, prev_end, w_start - 60)
+                hi_ms = min(w_end - min_word_dur_ms, w_start + 70)
+                lo_idx = max(0, min(n_frames - 1, int(math.ceil((lo_ms - win_s_ms) / 5.0))))
+                hi_idx = max(lo_idx, min(n_frames - 1, int(math.floor((hi_ms - win_s_ms) / 5.0))))
+
+                if rms[idx_s] < thr:
+                    # Premature highlight: w_start is in silence -> snap forward to exact 5ms onset
+                    if hi_idx >= idx_s:
+                        above = np.where(rms[idx_s : hi_idx + 1] >= thr)[0]
+                        if len(above) > 0:
+                            onset_idx = idx_s + int(above[0])
+                            back_idx = onset_idx
+                            for step in (1, 2):
+                                cand = onset_idx - step
+                                if cand >= lo_idx and (flux[cand] >= flux_thr or rms[cand] >= thr * 0.55):
+                                    back_idx = cand
+                                else:
+                                    break
+                            new_start = int(win_s_ms + back_idx * 5)
+                else:
+                    # Potential late highlight: w_start is already inside vocal energy -> pull backward up to 60ms
+                    if idx_s > lo_idx:
+                        below = np.where(rms[lo_idx : idx_s + 1] < thr)[0]
+                        if len(below) > 0:
+                            onset_idx = lo_idx + int(below[-1]) + 1
+                            onset_idx = min(onset_idx, idx_s)
+                            back_idx = onset_idx
+                            for step in (1, 2):
+                                cand = onset_idx - step
+                                if cand >= lo_idx and (flux[cand] >= flux_thr or rms[cand] >= thr * 0.55):
+                                    back_idx = cand
+                                else:
+                                    break
+                            new_start = int(win_s_ms + back_idx * 5)
+
+                # Clamp new_start before optional trailing-silence trim on new_end
+                new_start = max(0, prev_end, new_start)
+                if new_start > w_end - min_word_dur_ms:
+                    new_start = max(0, prev_end, min(w_start, w_end - min_word_dur_ms))
+
+                # Gentle trailing-silence trim (up to 50ms) so next word's attack isn't blocked by prev_end
+                idx_e = max(0, min(n_frames - 1, int(round((w_end - win_s_ms) / 5.0))))
+                if rms[idx_e] < thr:
+                    trim_lo_ms = max(new_start + min_word_dur_ms, w_end - 50)
+                    trim_lo_idx = max(0, min(idx_e, int(math.ceil((trim_lo_ms - win_s_ms) / 5.0))))
+                    if idx_e > trim_lo_idx:
+                        voiced_tail = np.where(rms[trim_lo_idx : idx_e + 1] >= thr)[0]
+                        if len(voiced_tail) > 0:
+                            last_voiced_idx = trim_lo_idx + int(voiced_tail[-1])
+                            cand_end = int(win_s_ms + (last_voiced_idx + 1) * 5)
+                            if cand_end >= new_start + min_word_dur_ms:
+                                new_end = min(w_end, cand_end)
+
+        new_start = max(0, prev_end, new_start)
+        new_end = max(new_start + min_word_dur_ms, new_end)
+        refined.append((new_start, new_end))
+
+    return refined
 
 
 def run_pipeline(
@@ -660,9 +842,10 @@ def run_pipeline(
     # PASS 1: Global Two-Pass Speaker Diarization (Fixes Issue #1)
     # -----------------------------------------------------------------------
     diarizer = Lightweight512MBDiarizer(
-        max_speakers=8, similarity_threshold=0.62, continuity_bonus=0.18
+        max_speakers=13, similarity_threshold=0.62, continuity_bonus=0.18, use_speaker_adapter=True
     )
     seed_embeddings: Dict[str, np.ndarray] = {}
+    seed_prototype_banks: Dict[str, List[np.ndarray]] = {}
     fixed_overrides: Dict[int, str] = {}
 
     module_dir = Path(__file__).resolve().parent
@@ -719,6 +902,7 @@ def run_pipeline(
                         embs.append(e)
 
             if embs:
+                seed_prototype_banks[spk_id] = embs
                 mean_emb = np.mean(np.stack(embs, axis=0), axis=0)
                 seed_embeddings[spk_id] = (mean_emb / (np.linalg.norm(mean_emb) + 1e-8)).astype(np.float32)
 
@@ -748,9 +932,9 @@ def run_pipeline(
     }
 
 
-    # Opening narration cards 1-19 (00:00:55 to 00:02:18, start_ms < 190000)
+    # Opening narration cards 1-19 (00:00:55 to 00:02:18, start_ms < 138500)
     for idx, seg in enumerate(parsed_segments):
-        if int(seg["start_ms"]) < 190000:
+        if int(seg["start_ms"]) < 138500:
             fixed_overrides[idx] = "SPK_00"
 
     # Multi-speaker key scenes ground truth overrides
@@ -794,16 +978,40 @@ def run_pipeline(
         segment_audios=segment_audios,
         segment_spans_ms=segment_spans,
         seed_embeddings=seed_embeddings,
+        seed_prototype_banks=seed_prototype_banks,
         fixed_speaker_overrides=fixed_overrides,
     )
 
     # -----------------------------------------------------------------------
-    # PASS 2: Acoustic Word Alignment & Prosody Extraction (Fixes Issue #2)
+    # PASS 2: Acoustic Word Alignment, Neural WhiStress & Prosody Extraction
     # -----------------------------------------------------------------------
     acoustic_words = extract_all_acoustic_words(
         wav_path=wav_path, parsed_segments=parsed_segments
     )
+    whistress_scorer = None
+    if has_audio:
+        try:
+            from backend.ml_engine.whistress_scorer import WhiStressProminenceScorer
+
+            scorer = WhiStressProminenceScorer()
+            if scorer.ready:
+                whistress_scorer = scorer
+                print("[CWI] Loaded trained WhiStress Layer-9 neural prominence scorer on GPU/CPU.")
+        except Exception:
+            whistress_scorer = None
+
     pitch_tracker = SpeakerPitchTracker()
+    pm_sound = None
+    if has_audio and Path(wav_path).exists():
+        try:
+            import parselmouth
+
+            pm_sound = parselmouth.Sound(str(wav_path))
+            print(f"[CWI] Loaded parselmouth.Sound ({pm_sound.duration:.1f}s) for octave-error-free pitch/intensity tracking.")
+        except Exception as exc:
+            print(f"[CWI] parselmouth unavailable ({exc}); falling back to librosa.yin.")
+            pm_sound = None
+
     raw_segment_data: List[Dict[str, object]] = []
     all_prosody_rms: List[float] = []
 
@@ -820,33 +1028,63 @@ def run_pipeline(
         if not raw_words:
             continue
 
-        word_spans, is_word0_whisper = align_words_to_acoustic_waveform(
+        word_spans = align_words_to_acoustic_waveform(
             seg_audio=seg_audio,
             seg_start_ms=seg_start_ms,
             seg_end_ms=seg_end_ms,
             raw_words=raw_words,
             acoustic_words=acoustic_words,
             sr=sr,
-            return_meta=True,
         )
 
-        # PASS 2b: Snap to true acoustic vocal onset (eliminates premature character highlighting)
-        # Snapping is applied ONLY if Word 0 was unmatched (DSP fallback) to prevent premature highlights on SRT fallbacks.
-        # When Word 0 is matched to Whisper, Whisper's acoustic cross-attention timestamp is already the exact vocal onset.
-        if has_audio and word_spans and len(audio_full) > 0 and (not is_word0_whisper):
-            w0_s = word_spans[0][0]
-            wN_e = word_spans[-1][1]
-            acoustic_onset = detect_card_acoustic_onset(
+        # Recheck long first words even when ASR supplied a confident text match.
+        if has_audio and word_spans and len(audio_full) > 0:
+            first_start, first_end = word_spans[0]
+            onset = detect_card_acoustic_onset(audio_full, sr, first_start, first_end)
+            if onset > first_start:
+                word_spans[0] = (onset, first_end)
+            word_spans = refine_word_boundaries_acoustic(
                 audio=audio_full,
                 sr=sr,
-                w_start=w0_s,
-                w_end=wN_e,
+                word_spans=word_spans,
+                first_start_floor_ms=onset if onset > first_start else 0,
             )
-            word_spans = snap_card_words_to_acoustic_onset(word_spans, acoustic_onset)
+
+        neural_prom_scores: Optional[List[float]] = None
+        if whistress_scorer is not None and has_audio and word_spans:
+            c_s = max(0, int((word_spans[0][0] / 1000.0) * sr) - 1600)
+            c_e = min(len(audio_full), int((word_spans[-1][1] / 1000.0) * sr) + 1600)
+            if c_e - c_s >= 1600:
+                neural_prom_scores = whistress_scorer.score_words(audio_full[c_s:c_e], raw_words)
+
+        # Extract per-card Praat pitch & intensity once via parselmouth when available
+        pm_pitch_times: Optional[np.ndarray] = None
+        pm_pitch_freqs: Optional[np.ndarray] = None
+        pm_inten_obj = None
+        pm_inten_floor: float = -1e9
+        if pm_sound is not None and word_spans:
+            try:
+                p_from = max(0.0, word_spans[0][0] / 1000.0 - 0.05)
+                p_to = min(float(pm_sound.duration), word_spans[-1][1] / 1000.0 + 0.05)
+                if p_to - p_from >= 0.06:
+                    part = pm_sound.extract_part(from_time=p_from, to_time=p_to, preserve_times=True)
+                    pitch_obj = part.to_pitch(time_step=0.01, pitch_floor=65.0, pitch_ceiling=380.0)
+                    pm_pitch_times = np.asarray(pitch_obj.xs(), dtype=np.float64)
+                    pm_pitch_freqs = np.asarray(pitch_obj.selected_array["frequency"], dtype=np.float64)
+                    if p_to - p_from >= 0.08:
+                        pm_inten_obj = part.to_intensity(minimum_pitch=75.0, time_step=0.01)
+                        iv = np.asarray(pm_inten_obj.values[0], dtype=np.float64)
+                        finite_iv = iv[np.isfinite(iv)]
+                        if len(finite_iv) > 0:
+                            pm_inten_floor = float(np.max(finite_iv)) - 22.0
+            except Exception:
+                pm_pitch_times = None
+                pm_pitch_freqs = None
+                pm_inten_obj = None
 
         word_raw_info: List[Dict[str, object]] = []
         for w_idx, (w_text, (w_start, w_end)) in enumerate(zip(raw_words, word_spans)):
-            w_dur = max(140, w_end - w_start)
+            w_dur = max(60, w_end - w_start)
             ws_sample = max(0, int((w_start / 1000.0) * sr))
             we_sample = min(len(audio_full), int((w_end / 1000.0) * sr))
             w_audio = audio_full[ws_sample:we_sample]
@@ -854,15 +1092,53 @@ def run_pipeline(
             if has_audio and len(w_audio) >= 400:
                 rms_val = float(np.sqrt(np.mean(np.square(w_audio)) + 1e-12))
                 rms_db = max(-60.0, min(0.0, 20.0 * math.log10(max(rms_val, 1e-4))))
-                f0_series = librosa.yin(
-                    w_audio,
-                    fmin=65.0,
-                    fmax=380.0,
-                    sr=sr,
-                    frame_length=min(len(w_audio), 1024),
-                    hop_length=256,
-                )
-                voiced_f0 = [float(x) for x in f0_series if 65.0 <= x <= 380.0]
+                voiced_f0: List[float] = []
+
+                if pm_pitch_times is not None and pm_pitch_freqs is not None and rms_val >= 0.008:
+                    ws_sec = w_start / 1000.0
+                    we_sec = w_end / 1000.0
+                    mask = (
+                        (pm_pitch_times >= ws_sec)
+                        & (pm_pitch_times <= we_sec)
+                        & (pm_pitch_freqs >= 65.0)
+                        & (pm_pitch_freqs <= 380.0)
+                    )
+                    if np.any(mask):
+                        cand_t = pm_pitch_times[mask]
+                        cand_f = pm_pitch_freqs[mask]
+                        if pm_inten_obj is not None:
+                            for t_val, f_val in zip(cand_t, cand_f):
+                                iv_t = pm_inten_obj.get_value(float(t_val))
+                                if iv_t is None or (not math.isfinite(iv_t)) or iv_t >= pm_inten_floor:
+                                    voiced_f0.append(float(f_val))
+                        else:
+                            voiced_f0 = [float(f_val) for f_val in cand_f]
+                else:
+                    # Fallback to librosa.yin when parselmouth is unavailable
+                    if len(w_audio) < 1024:
+                        pad_each = (1024 - len(w_audio)) // 2 + 1
+                        ctx_s = max(0, ws_sample - pad_each)
+                        ctx_e = min(len(audio_full), we_sample + pad_each)
+                        f0_audio = audio_full[ctx_s:ctx_e]
+                    else:
+                        f0_audio = w_audio
+                    if rms_val >= 0.008 and len(f0_audio) >= 1024:
+                        f0_series = librosa.yin(
+                            f0_audio,
+                            fmin=65.0,
+                            fmax=380.0,
+                            sr=sr,
+                            frame_length=1024,
+                            hop_length=256,
+                        )
+                        rms_frames = librosa.feature.rms(y=f0_audio, frame_length=1024, hop_length=256)[0]
+                        n_min = min(len(f0_series), len(rms_frames))
+                        voiced_f0 = [
+                            float(f0_series[k])
+                            for k in range(n_min)
+                            if rms_frames[k] >= 0.008 and 65.0 <= f0_series[k] <= 380.0
+                        ]
+
                 spk_med_f0 = pitch_tracker.update_and_get_median(spk_id, voiced_f0)
                 f0_word = float(np.median(voiced_f0)) if voiced_f0 else spk_med_f0
             else:
@@ -895,6 +1171,13 @@ def run_pipeline(
                     "end_ms": w_end,
                     "duration_ms": w_dur,
                     "prosody": prosody,
+                    "prev_gap": prev_gap,
+                    "next_gap": next_gap,
+                    "neural_prom": (
+                        float(neural_prom_scores[w_idx])
+                        if (neural_prom_scores is not None and w_idx < len(neural_prom_scores))
+                        else None
+                    ),
                 }
             )
 
@@ -924,24 +1207,67 @@ def run_pipeline(
         spk_meta = SPEAKER_PALETTE.get(spk_id, SPEAKER_PALETTE["SPK_01"])
         word_tokens: List[WordToken] = []
         events_out: List[NonSpeechEvent] = []
+        seg_words: List[Dict[str, object]] = seg_dict["words"]  # type: ignore
 
-        for w_info in seg_dict["words"]:  # type: ignore
-            prosody_m: ProsodyMetrics = w_info["prosody"]
-            w_dur_m: int = int(w_info["duration_ms"])
+        # Detect whether the entire card/line is shouted (exempts function words from suppression)
+        card_rms_vals = [float(w_info["prosody"].rms_db) for w_info in seg_words]  # type: ignore
+        is_shouted_line = bool(
+            card_rms_vals
+            and float(np.median(card_rms_vals)) >= (video_loudness.shout_rms_db - 2.5)
+        )
 
-            # Adapt prominence to global video loudness calibration
+        # First pass over card words: compute calibrated prominence + function-word suppression
+        card_prominences: List[float] = []
+        card_is_func: List[bool] = []
+        for w_info in seg_words:
+            prosody_m: ProsodyMetrics = w_info["prosody"]  # type: ignore
+            w_text_str = str(w_info["text"])
+            is_func = (not is_shouted_line) and (clean_word(w_text_str) in FUNCTION_WORDS)
+            card_is_func.append(is_func)
+
+            # Adapt prominence to global video loudness calibration + fuse neural WhiStress Layer-9 when available
             loud_ref = video_loudness.median_speech_rms_db - 8.0
             loud_span = max(10.0, video_loudness.shout_rms_db - loud_ref)
             loud_salience = max(0.0, min(1.0, (prosody_m.rms_db - loud_ref) / loud_span))
             pitch_salience = max(0.0, min(1.0, abs(prosody_m.f0_word_hz - prosody_m.f0_speaker_median_hz) / 55.0))
-            prominence = round(min(1.0, 0.65 * loud_salience + 0.35 * pitch_salience), 4)
+            acoustic_prom = min(1.0, 0.65 * loud_salience + 0.35 * pitch_salience)
+            neural_p = w_info.get("neural_prom")
+            if neural_p is not None:
+                prominence = round(min(1.0, 0.55 * float(neural_p) + 0.45 * acoustic_prom), 4)
+            else:
+                prominence = round(acoustic_prom, 4)
+
+            if is_func:
+                prominence = min(prominence, 0.45)
+            card_prominences.append(prominence)
+
+        # Per-card high-emphasis cap: at most max(1, round(len(words) / 5)) words with prominence >= 0.72
+        max_high_emph = max(1, round(len(seg_words) / 5))
+        high_emph_indices = [i for i, pr in enumerate(card_prominences) if pr >= 0.72]
+        if len(high_emph_indices) > max_high_emph:
+            high_emph_indices.sort(
+                key=lambda i: (card_prominences[i], float(seg_words[i]["prosody"].rms_db)),  # type: ignore
+                reverse=True,
+            )
+            for drop_idx in high_emph_indices[max_high_emph:]:
+                card_prominences[drop_idx] = 0.68
+
+        for w_idx_c, w_info in enumerate(seg_words):
+            prosody_m = w_info["prosody"]  # type: ignore
+            w_dur_m: int = int(w_info["duration_ms"])
+            prominence = card_prominences[w_idx_c]
+            is_func = card_is_func[w_idx_c]
+
+            p_gap = int(w_info.get("prev_gap", 0))
+            n_gap = int(w_info.get("next_gap", 0))
+            calibrated_hold = (p_gap >= 220) and (n_gap >= 220) and (prominence >= 0.55)
 
             prosody_calibrated = ProsodyMetrics(
                 rms_db=prosody_m.rms_db,
                 f0_word_hz=prosody_m.f0_word_hz,
                 f0_speaker_median_hz=prosody_m.f0_speaker_median_hz,
                 prominence_score=prominence,
-                isolated_silence_hold=prosody_m.isolated_silence_hold,
+                isolated_silence_hold=bool(calibrated_hold),
                 pitch_contour_norm=prosody_m.pitch_contour_norm,
             )
 
@@ -951,6 +1277,16 @@ def run_pipeline(
                 intensity=1.0,
                 loudness_stats=video_loudness,
             )
+            if is_func and typo.crest_scale > 1.08:
+                typo = typo.model_copy(
+                    update={
+                        "crest_scale": 1.08,
+                        "crest_sustain_scale": round(0.70 * 1.08, 4),
+                        "opsz": round(14.0 * 1.08, 1),
+                        "ytas": 750,
+                        "ytde": -203,
+                    }
+                )
             word_tokens.append(
                 WordToken(
                     word_id=str(w_info["word_id"]),
@@ -1038,16 +1374,48 @@ def recalibrate_cwi_json(json_path: str = "D:/dune/final_video.cwi.json") -> Lis
     specs_out: List[CaptionSpec] = []
     for s_dict in raw_specs:
         updated_words: List[WordToken] = []
-        for w_dict in s_dict.get("words", []):
+        raw_words_list = s_dict.get("words", [])
+        card_rms_vals = [float(w["prosody"]["rms_db"]) for w in raw_words_list if "prosody" in w]
+        is_shouted_line = bool(
+            card_rms_vals
+            and float(np.median(card_rms_vals)) >= (video_stats.shout_rms_db - 2.5)
+        )
+
+        card_proms: List[float] = []
+        card_is_func: List[bool] = []
+        for w_dict in raw_words_list:
+            p_dict = w_dict["prosody"]
+            rms_db = float(p_dict["rms_db"])
+            f0_word = float(p_dict["f0_word_hz"])
+            f0_med = float(p_dict["f0_speaker_median_hz"])
+            is_func = (not is_shouted_line) and (clean_word(str(w_dict["text"])) in FUNCTION_WORDS)
+            card_is_func.append(is_func)
+
+            loud_salience = max(0.0, min(1.0, (rms_db - loud_ref) / loud_span))
+            pitch_salience = max(0.0, min(1.0, abs(f0_word - f0_med) / 55.0))
+            prominence = round(min(1.0, 0.65 * loud_salience + 0.35 * pitch_salience), 4)
+            if is_func:
+                prominence = min(prominence, 0.45)
+            card_proms.append(prominence)
+
+        max_high_emph = max(1, round(len(raw_words_list) / 5))
+        high_emph_indices = [i for i, pr in enumerate(card_proms) if pr >= 0.72]
+        if len(high_emph_indices) > max_high_emph:
+            high_emph_indices.sort(
+                key=lambda i: (card_proms[i], float(raw_words_list[i]["prosody"]["rms_db"])),
+                reverse=True,
+            )
+            for drop_idx in high_emph_indices[max_high_emph:]:
+                card_proms[drop_idx] = 0.68
+
+        for w_i, w_dict in enumerate(raw_words_list):
             p_dict = w_dict["prosody"]
             rms_db = float(p_dict["rms_db"])
             f0_word = float(p_dict["f0_word_hz"])
             f0_med = float(p_dict["f0_speaker_median_hz"])
             dur_ms = int(w_dict["duration_ms"])
-
-            loud_salience = max(0.0, min(1.0, (rms_db - loud_ref) / loud_span))
-            pitch_salience = max(0.0, min(1.0, abs(f0_word - f0_med) / 55.0))
-            prominence = round(min(1.0, 0.65 * loud_salience + 0.35 * pitch_salience), 4)
+            prominence = card_proms[w_i]
+            is_func = card_is_func[w_i]
 
             prosody = ProsodyMetrics(
                 rms_db=rms_db,
@@ -1064,6 +1432,16 @@ def recalibrate_cwi_json(json_path: str = "D:/dune/final_video.cwi.json") -> Lis
                 intensity=1.0,
                 loudness_stats=video_stats,
             )
+            if is_func and typo.crest_scale > 1.08:
+                typo = typo.model_copy(
+                    update={
+                        "crest_scale": 1.08,
+                        "crest_sustain_scale": round(0.70 * 1.08, 4),
+                        "opsz": round(14.0 * 1.08, 1),
+                        "ytas": 750,
+                        "ytde": -203,
+                    }
+                )
 
             spk_info = SpeakerInfo(**w_dict["speaker"])
             token = WordToken(
@@ -1102,4 +1480,36 @@ def recalibrate_cwi_json(json_path: str = "D:/dune/final_video.cwi.json") -> Lis
 
 
 if __name__ == "__main__":
-    run_pipeline()
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Offline Video-to-Video CWI Pipeline for Dune")
+    parser.add_argument("--video", default="D:/dune/final_video.mp4", help="Input video path")
+    parser.add_argument("--wav", default="D:/dune/final_video_16k.wav", help="Extracted 16kHz mono WAV path")
+    parser.add_argument("--srt", default="D:/dune/final_video.srt", help="Input SRT subtitle path")
+    parser.add_argument("--out-json", default="D:/dune/final_video.cwi.json", help="Output CWI JSON path")
+    parser.add_argument("--burn-video", action="store_true", help="Also compile .ass and burn captions into output video")
+    parser.add_argument("--out-video", default="D:/dune/final_video_cwi.mp4", help="Output captioned video path")
+    parser.add_argument("--clip-start", type=float, default=None, help="Optional clip start time (seconds) for fast preview burn-in")
+    parser.add_argument("--clip-duration", type=float, default=None, help="Optional clip duration (seconds) for fast preview burn-in")
+    parser.add_argument("--nvenc", action="store_true", help="Use NVIDIA NVENC hardware encoding for FFmpeg burn-in")
+    args = parser.parse_args()
+
+    specs = run_pipeline(
+        video_path=args.video,
+        wav_path=args.wav,
+        srt_path=args.srt,
+        out_json=args.out_json,
+    )
+
+    if args.burn_video:
+        from frontend_renderer.offline_burnin.ffmpeg_burnin import burn_captions_into_video
+
+        out_vid = burn_captions_into_video(
+            input_video_path=args.video,
+            output_video_path=args.out_video,
+            specs=specs,
+            start_sec=args.clip_start,
+            duration_sec=args.clip_duration,
+            use_nvenc=args.nvenc,
+        )
+        print(f"[CWI] Burned captioned video saved to {out_vid}")
